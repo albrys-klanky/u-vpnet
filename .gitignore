@@ -1,0 +1,10 @@
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+network.json
+network.json.bak
+.awgmesh-cache/
+out/
