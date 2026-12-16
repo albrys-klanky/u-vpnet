@@ -37,6 +37,9 @@ type App struct {
 	ProxyPathsOverride      *ops.ProxyPaths
 	HealthcheckWaitOverride time.Duration
 	WARPAPIBaseURL          string
+	Passphrase              string
+
+	stateWasEncrypted bool
 
 	Out io.Writer
 	Err io.Writer
@@ -90,25 +93,37 @@ func (a *App) NewRootCmd() *cobra.Command {
 		a.newInitCmd(),
 		a.newValidateCmd(),
 		a.newGraphCmd(),
+		a.newDoctorCmd(),
 		a.newServerCmd(),
 		a.newInboundCmd(),
 		a.newOutboundCmd(),
 		a.newRouteCmd(),
 		a.newClientCmd(),
 		a.newProxyCmd(),
+		a.newStateCmd(),
 	)
 
 	return root
 }
 
 func (a *App) loadState() (*state.Network, error) {
-	return state.Load(a.StatePath)
+	net, wasEnc, pass, err := state.LoadWithPassphraseFunc(a.StatePath, func() (string, error) {
+		return a.resolvePassphrase(false)
+	})
+	if err != nil {
+		return nil, err
+	}
+	a.stateWasEncrypted = wasEnc
+	if wasEnc {
+		a.Passphrase = pass
+	}
+	return net, nil
 }
 
 func (a *App) saveState(net *state.Network) error {
-	return state.Save(a.StatePath, net, func(n *state.Network) error {
+	return state.SaveWithPassphrase(a.StatePath, net, func(n *state.Network) error {
 		return validator.Validate(n).Err()
-	})
+	}, a.Passphrase, a.stateWasEncrypted)
 }
 
 func (a *App) writeJSON(v any) error {

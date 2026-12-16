@@ -9,16 +9,59 @@ import (
 	"path/filepath"
 )
 
-// Load reads and parses network.json.
+// Load reads and parses plaintext network.json.
+// If the file is encrypted, it returns ErrPassphraseRequired (use LoadWithPassphrase).
 func Load(path string) (*Network, error) {
+	net, _, err := LoadWithPassphrase(path, "")
+	return net, err
+}
+
+// LoadWithPassphrase reads network.json, transparently decrypting it if encrypted.
+// Returns (network, wasEncrypted, err).
+func LoadWithPassphrase(path, passphrase string) (*Network, bool, error) {
+	net, wasEnc, _, err := LoadWithPassphraseFunc(path, func() (string, error) {
+		return passphrase, nil
+	})
+	return net, wasEnc, err
+}
+
+// LoadWithPassphraseFunc reads network.json once and invokes getPassphrase only if the file is encrypted.
+// Returns (network, wasEncrypted, resolvedPassphrase, err).
+func LoadWithPassphraseFunc(path string, getPassphrase func() (string, error)) (*Network, bool, string, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("read state file %q: %w", path, err)
+		return nil, false, "", fmt.Errorf("read state file %q: %w", path, err)
 	}
 
+	encrypted := IsEncryptedBytes(raw)
+	payload := raw
+	pass := ""
+	if encrypted {
+		if getPassphrase == nil {
+			return nil, true, "", ErrPassphraseRequired
+		}
+		pass, err = getPassphrase()
+		if err != nil {
+			return nil, true, "", err
+		}
+		pt, err := DecryptBytes(raw, pass)
+		if err != nil {
+			return nil, true, "", err
+		}
+		payload = pt
+	}
+
+	net, err := parseNetworkBytes(payload)
+	if err != nil {
+		return nil, encrypted, "", fmt.Errorf("parse state JSON %q: %w", path, err)
+	}
+	return net, encrypted, pass, nil
+}
+
+func parseNetworkBytes(raw []byte) (*Network, error) {
 	var net Network
 	if err := json.Unmarshal(raw, &net); err != nil {
-		return nil, fmt.Errorf("parse state JSON %q: %w", path, err)
+		return nil, err
 	}
 	if net.Servers == nil {
 		net.Servers = []Server{}
@@ -29,9 +72,15 @@ func Load(path string) (*Network, error) {
 	return &net, nil
 }
 
-// Save validates (via validateFn) and atomically writes network.json with 0600 permissions.
+// Save validates (via validateFn) and atomically writes plaintext network.json with 0600 permissions.
 // If an existing file is present, a backup is written to <path>.bak with 0600 permissions first.
 func Save(path string, net *Network, validateFn func(*Network) error) error {
+	return SaveWithPassphrase(path, net, validateFn, "", false)
+}
+
+// SaveWithPassphrase validates and atomically writes network.json (0600), encrypting with Argon2id + AES-256-GCM
+// when encrypt is true.
+func SaveWithPassphrase(path string, net *Network, validateFn func(*Network) error, passphrase string, encrypt bool) error {
 	if net == nil {
 		return errors.New("network state is nil")
 	}
@@ -49,7 +98,16 @@ func Save(path string, net *Network, validateFn func(*Network) error) error {
 		return fmt.Errorf("marshal state JSON: %w", err)
 	}
 
-	return atomicWriteFile0600(path, buf.Bytes(), true)
+	outBytes := buf.Bytes()
+	if encrypt {
+		encBytes, err := EncryptBytes(outBytes, passphrase)
+		if err != nil {
+			return err
+		}
+		outBytes = encBytes
+	}
+
+	return atomicWriteFile0600(path, outBytes, true)
 }
 
 // atomicWriteFile0600 writes data to a temporary file in the same directory,
