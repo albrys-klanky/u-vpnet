@@ -31,11 +31,12 @@ type App struct {
 	Compiler         *usingbox.Compiler
 	USingBoxProvider *binary.USingBoxProvider
 
-	// Optional hooks for tests to override SSH dialing, reboot timings, or remote proxy paths.
+	// Optional hooks for tests to override SSH dialing, reboot timings, remote proxy paths, or WARP API base URL.
 	DialServerFunc          func(ctx context.Context, net *state.Network, srv *state.Server) (sshclient.Runner, error)
 	RebootOptsOverride      *ops.RebootOptions
 	ProxyPathsOverride      *ops.ProxyPaths
 	HealthcheckWaitOverride time.Duration
+	WARPAPIBaseURL          string
 
 	Out io.Writer
 	Err io.Writer

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/albrys-klanky/u-vpnet/internal/awg"
 	"github.com/albrys-klanky/u-vpnet/internal/crypto"
@@ -187,7 +188,116 @@ func (a *App) newClientCmd() *cobra.Command {
 		},
 	}
 
-	clientCmd.AddCommand(addCmd, listCmd, exportCmd, revokeCmd)
+	// client add-bundle
+	var bundleServer, bundleInbound, bundleOutDir string
+	var bundleProfiles []string
+	var bundlePSK, bundleQR bool
+	addBundleCmd := &cobra.Command{
+		Use:   "add-bundle <user>",
+		Short: "Create multiple routing profiles for a user atomically (e.g. --profiles warp,nl-direct,nl-warp)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			user := args[0]
+			if len(bundleProfiles) == 0 {
+				return fmt.Errorf("specify at least one profile via --profiles (e.g. warp,nl-direct,nl-warp)")
+			}
+			cleanProfiles := make([]string, 0, len(bundleProfiles))
+			seenProfiles := make(map[string]bool, len(bundleProfiles))
+			for _, rawProf := range bundleProfiles {
+				prof := strings.TrimSpace(rawProf)
+				if prof == "" {
+					return fmt.Errorf("--profiles contains an empty profile name")
+				}
+				if seenProfiles[prof] {
+					return fmt.Errorf("--profiles contains duplicate profile %q", prof)
+				}
+				seenProfiles[prof] = true
+				cleanProfiles = append(cleanProfiles, prof)
+			}
+
+			netState, err := a.loadState()
+			if err != nil {
+				return err
+			}
+			var created []state.Client
+			for _, prof := range cleanProfiles {
+				cl, err := addClientRecord(netState, user, "", bundleServer, bundleInbound, prof, 0, bundlePSK)
+				if err != nil {
+					return err
+				}
+				created = append(created, *cl)
+			}
+			if err := a.saveState(netState); err != nil {
+				return err
+			}
+
+			if bundleOutDir != "" {
+				if err := os.MkdirAll(bundleOutDir, 0o700); err != nil {
+					return fmt.Errorf("create output directory %q: %w", bundleOutDir, err)
+				}
+				for _, cl := range created {
+					conf, err := awg.RenderClientConf(netState, cl.ID)
+					if err != nil {
+						return err
+					}
+					confPath := filepath.Join(bundleOutDir, cl.ID+".conf")
+					if err := awg.WriteSecretFile0600(confPath, []byte(conf)); err != nil {
+						return err
+					}
+					if bundleQR {
+						pngPath := filepath.Join(bundleOutDir, cl.ID+".png")
+						if err := awg.WriteQRPNG(conf, pngPath, 512); err != nil {
+							return err
+						}
+					}
+				}
+			}
+
+			if a.JSONOutput {
+				out := make([]map[string]any, 0, len(created))
+				for _, cl := range created {
+					out = append(out, map[string]any{
+						"id":      cl.ID,
+						"user":    cl.User,
+						"profile": cl.Profile,
+						"address": cl.Address,
+						"mtu":     cl.MTU,
+					})
+				}
+				return a.writeJSON(out)
+			}
+			fmt.Fprintf(a.Out, "Created %d client profiles for %q:\n", len(created), user)
+			for _, cl := range created {
+				fmt.Fprintf(a.Out, "  - %-20s ip=%-14s mtu=%d\n", cl.ID, cl.Address, cl.MTU)
+			}
+			if bundleOutDir != "" {
+				fmt.Fprintf(a.Out, "Exported bundle files (0600) to %s (qr=%v)\n", bundleOutDir, bundleQR)
+			} else if bundleQR {
+				for _, cl := range created {
+					conf, err := awg.RenderClientConf(netState, cl.ID)
+					if err != nil {
+						return err
+					}
+					qr, err := awg.RenderQRTerminal(conf)
+					if err != nil {
+						return err
+					}
+					fmt.Fprintf(a.Out, "\n### %s ###\n%s\n", cl.ID, qr)
+				}
+			}
+			return nil
+		},
+	}
+	addBundleCmd.Flags().StringVar(&bundleServer, "server", "", "Entry server ID (required)")
+	addBundleCmd.Flags().StringVar(&bundleInbound, "inbound", "", "Entry inbound ID (required)")
+	addBundleCmd.Flags().StringSliceVar(&bundleProfiles, "profiles", []string{"warp", "nl-direct", "nl-warp"}, "Comma-separated routing profiles to create")
+	addBundleCmd.Flags().BoolVar(&bundlePSK, "psk", false, "Generate unique PreSharedKey per profile")
+	addBundleCmd.Flags().StringVar(&bundleOutDir, "export-dir", "", "Optional directory to immediately export 0600 .conf (and .png if --qr)")
+	addBundleCmd.Flags().BoolVar(&bundleQR, "qr", false, "Also render QR codes (PNG when --export-dir is set, terminal ANSI otherwise)")
+	_ = addBundleCmd.MarkFlagRequired("server")
+	_ = addBundleCmd.MarkFlagRequired("inbound")
+
+	clientCmd.AddCommand(addCmd, addBundleCmd, listCmd, exportCmd, revokeCmd)
 	return clientCmd
 }
 
