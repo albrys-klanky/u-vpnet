@@ -1,0 +1,168 @@
+package cli
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+
+	"github.com/albrys-klanky/u-vpnet/internal/graph"
+	"github.com/albrys-klanky/u-vpnet/internal/state"
+	"github.com/albrys-klanky/u-vpnet/internal/validator"
+	"github.com/spf13/cobra"
+)
+
+type App struct {
+	StatePath   string
+	JSONOutput  bool
+	ShowSecrets bool
+
+	Version string
+	Commit  string
+
+	Out io.Writer
+	Err io.Writer
+}
+
+func NewApp(version, commit string) *App {
+	return &App{
+		StatePath: "network.json",
+		Version:   version,
+		Commit:    commit,
+		Out:       os.Stdout,
+		Err:       os.Stderr,
+	}
+}
+
+func (a *App) NewRootCmd() *cobra.Command {
+	root := &cobra.Command{
+		Use:           "awgmesh",
+		Short:         "Declarative CLI for managing AmneziaWG 3.1 VPN server networks over u-sing-box",
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		Version:       fmt.Sprintf("%s (%s)", a.Version, a.Commit),
+	}
+	root.SetOut(a.Out)
+	root.SetErr(a.Err)
+
+	pf := root.PersistentFlags()
+	pf.StringVar(&a.StatePath, "state", "network.json", "Path to network.json state file")
+	pf.BoolVar(&a.JSONOutput, "json", false, "Emit machine-readable JSON output")
+	pf.BoolVar(&a.ShowSecrets, "show-secrets", false, "Show private keys and secrets in stdout/diff (redacted by default)")
+
+	root.AddCommand(
+		a.newInitCmd(),
+		a.newValidateCmd(),
+		a.newGraphCmd(),
+	)
+
+	return root
+}
+
+func (a *App) loadState() (*state.Network, error) {
+	return state.Load(a.StatePath)
+}
+
+func (a *App) saveState(net *state.Network) error {
+	return state.Save(a.StatePath, net, func(n *state.Network) error {
+		return validator.Validate(n).Err()
+	})
+}
+
+func (a *App) writeJSON(v any) error {
+	enc := json.NewEncoder(a.Out)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
+}
+
+func (a *App) newInitCmd() *cobra.Command {
+	var name, engine string
+	var force bool
+	cmd := &cobra.Command{
+		Use:   "init",
+		Short: "Initialize a new network.json state file",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if !force {
+				if _, err := os.Stat(a.StatePath); err == nil {
+					return fmt.Errorf("state file %q already exists (use --force to overwrite)", a.StatePath)
+				}
+			}
+			net := state.NewNetwork(name, engine)
+			if err := a.saveState(net); err != nil {
+				return err
+			}
+			if a.JSONOutput {
+				return a.writeJSON(map[string]any{
+					"status":       "initialized",
+					"state_path":   a.StatePath,
+					"network_name": net.NetworkName,
+					"engine":       net.Engine.Type,
+				})
+			}
+			fmt.Fprintf(a.Out, "Initialized %s (network=%q, engine=%s)\n", a.StatePath, net.NetworkName, net.Engine.Type)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&name, "name", "main-vpn", "Logical network name")
+	cmd.Flags().StringVar(&engine, "engine", state.EngineTypeUSingBox, "Proxy engine adapter")
+	cmd.Flags().BoolVar(&force, "force", false, "Overwrite existing state file")
+	return cmd
+}
+
+func (a *App) newValidateCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "validate",
+		Short: "Validate network.json against all graph, AWG 3.1, IPAM, and cascade MTU invariants",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			net, err := a.loadState()
+			if err != nil {
+				return err
+			}
+			res := validator.Validate(net)
+			if a.JSONOutput {
+				_ = a.writeJSON(res)
+				if res.HasErrors() {
+					return errors.New("validation failed")
+				}
+				return nil
+			}
+			if len(res.Issues) == 0 {
+				fmt.Fprintf(a.Out, "OK: %s is valid (%d servers, %d clients, 0 issues)\n",
+					a.StatePath, len(net.Servers), len(net.Clients))
+				return nil
+			}
+			for _, iss := range res.Issues {
+				fmt.Fprintln(a.Out, iss.String())
+			}
+			return res.Err()
+		},
+	}
+}
+
+func (a *App) newGraphCmd() *cobra.Command {
+	var format string
+	cmd := &cobra.Command{
+		Use:   "graph",
+		Short: "Render the VPN network topology (ascii or Graphviz dot)",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			net, err := a.loadState()
+			if err != nil {
+				return err
+			}
+			switch strings.ToLower(format) {
+			case "ascii", "":
+				fmt.Fprint(a.Out, graph.RenderASCII(net))
+			case "dot":
+				fmt.Fprint(a.Out, graph.RenderDOT(net))
+			default:
+				return fmt.Errorf("unsupported graph format %q (supported: ascii, dot)", format)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&format, "format", "ascii", "Output format: ascii or dot")
+	return cmd
+}
