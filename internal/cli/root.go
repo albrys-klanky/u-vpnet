@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,8 @@ import (
 	"github.com/albrys-klanky/u-vpnet/internal/compiler"
 	"github.com/albrys-klanky/u-vpnet/internal/compiler/usingbox"
 	"github.com/albrys-klanky/u-vpnet/internal/graph"
+	"github.com/albrys-klanky/u-vpnet/internal/ops"
+	"github.com/albrys-klanky/u-vpnet/internal/sshclient"
 	"github.com/albrys-klanky/u-vpnet/internal/state"
 	"github.com/albrys-klanky/u-vpnet/internal/validator"
 	"github.com/spf13/cobra"
@@ -26,6 +29,10 @@ type App struct {
 
 	Registry *compiler.Registry
 
+	// Optional hooks for tests to override SSH dialing or reboot timings.
+	DialServerFunc     func(ctx context.Context, net *state.Network, srv *state.Server) (sshclient.Runner, error)
+	RebootOptsOverride *ops.RebootOptions
+
 	Out io.Writer
 	Err io.Writer
 }
@@ -39,6 +46,15 @@ func NewApp(version, commit string) *App {
 		Out:       os.Stdout,
 		Err:       os.Stderr,
 	}
+}
+
+func (a *App) dialServer(ctx context.Context, net *state.Network, srv *state.Server) (sshclient.Runner, error) {
+	if a.DialServerFunc != nil {
+		return a.DialServerFunc(ctx, net, srv)
+	}
+	return sshclient.Dial(ctx, srv.Host, srv.SSH, sshclient.DialOptions{
+		JumpResolver: sshclient.NewJumpResolver(net),
+	})
 }
 
 func (a *App) NewRootCmd() *cobra.Command {
@@ -61,6 +77,7 @@ func (a *App) NewRootCmd() *cobra.Command {
 		a.newInitCmd(),
 		a.newValidateCmd(),
 		a.newGraphCmd(),
+		a.newServerCmd(),
 		a.newInboundCmd(),
 		a.newOutboundCmd(),
 		a.newRouteCmd(),

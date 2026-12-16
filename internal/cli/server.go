@@ -1,0 +1,413 @@
+package cli
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/albrys-klanky/u-vpnet/internal/crypto"
+	"github.com/albrys-klanky/u-vpnet/internal/ops"
+	"github.com/albrys-klanky/u-vpnet/internal/sshclient"
+	"github.com/albrys-klanky/u-vpnet/internal/state"
+	"github.com/spf13/cobra"
+)
+
+func (a *App) newServerCmd() *cobra.Command {
+	serverCmd := &cobra.Command{
+		Use:   "server",
+		Short: "Manage VPN servers in network.json and run Ubuntu LTS OS operations over pinned SSH",
+	}
+
+	// server add
+	var host, user, keyPath, fingerprint, role, proxyJump, socks5 string
+	var port int
+	var probeOnAdd bool
+	addCmd := &cobra.Command{
+		Use:   "add <id>",
+		Short: "Register a server with pinned SSH SHA256 host key fingerprint",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			id := args[0]
+			netState, err := a.loadState()
+			if err != nil {
+				return err
+			}
+			if existing, _ := netState.FindServer(id); existing != nil {
+				return fmt.Errorf("server %q already exists", id)
+			}
+			srv := state.Server{
+				ID:   id,
+				Role: role,
+				Host: host,
+				SSH: state.SSHConfig{
+					Port:               port,
+					User:               user,
+					KeyPath:            keyPath,
+					HostKeyFingerprint: fingerprint,
+					ProxyJump:          proxyJump,
+					SOCKS5Proxy:        socks5,
+				},
+				Inbounds:  []state.Inbound{},
+				Outbounds: []state.Outbound{},
+				Routes:    []state.Route{},
+			}
+
+			var probeRes *ops.ServerProbe
+			if probeOnAdd {
+				ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
+				defer cancel()
+				r, err := a.dialServer(ctx, netState, &srv)
+				if err != nil {
+					return fmt.Errorf("SSH probe failed for %q: %w", id, err)
+				}
+				defer r.Close()
+				probeRes, err = ops.ProbeServer(ctx, r)
+				if err != nil {
+					return err
+				}
+			}
+
+			netState.Servers = append(netState.Servers, srv)
+			if err := a.saveState(netState); err != nil {
+				return err
+			}
+			if a.JSONOutput {
+				return a.writeJSON(map[string]any{
+					"id":          srv.ID,
+					"host":        srv.Host,
+					"role":        srv.Role,
+					"ssh_port":    srv.SSH.Port,
+					"ssh_user":    srv.SSH.User,
+					"fingerprint": srv.SSH.HostKeyFingerprint,
+					"probe":       probeRes,
+				})
+			}
+			fmt.Fprintf(a.Out, "Added server %q (%s@%s:%d, fp=%s)\n",
+				srv.ID, srv.SSH.User, srv.Host, srv.SSH.Port, srv.SSH.HostKeyFingerprint)
+			if probeRes != nil {
+				fmt.Fprintf(a.Out, "  OS: %s (%s, kernel %s, ubuntu_lts=%v, amd64=%v)\n",
+					probeRes.OSPrettyName, probeRes.Arch, probeRes.Kernel, probeRes.IsUbuntuLTS, probeRes.IsAMD64)
+			}
+			return nil
+		},
+	}
+	addCmd.Flags().StringVar(&host, "host", "", "Server IP or hostname (required)")
+	addCmd.Flags().IntVar(&port, "port", 22, "SSH port")
+	addCmd.Flags().StringVar(&user, "user", "ubuntu", "SSH username")
+	addCmd.Flags().StringVar(&keyPath, "key-path", "", "Path to SSH private key (optional if using ssh-agent)")
+	addCmd.Flags().StringVar(&fingerprint, "fingerprint", "", "Pinned SSH host key fingerprint SHA256:... (required)")
+	addCmd.Flags().StringVar(&role, "role", "", "Optional logical role (e.g. entry, exit, relay)")
+	addCmd.Flags().StringVar(&proxyJump, "proxy-jump", "", "Optional bastion server ID from network.json")
+	addCmd.Flags().StringVar(&socks5, "socks5", "", "Optional SOCKS5 proxy address (e.g. socks5://127.0.0.1:1080)")
+	addCmd.Flags().BoolVar(&probeOnAdd, "probe", false, "Connect via SSH and verify OS/arch before saving")
+	_ = addCmd.MarkFlagRequired("host")
+	_ = addCmd.MarkFlagRequired("fingerprint")
+
+	// server list
+	listCmd := &cobra.Command{
+		Use:   "list",
+		Short: "List registered servers",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			netState, err := a.loadState()
+			if err != nil {
+				return err
+			}
+			if a.JSONOutput {
+				if !a.ShowSecrets {
+					return a.writeJSON(redactServersForJSON(netState.Servers))
+				}
+				return a.writeJSON(netState.Servers)
+			}
+			if len(netState.Servers) == 0 {
+				fmt.Fprintln(a.Out, "No servers registered.")
+				return nil
+			}
+			for _, srv := range netState.Servers {
+				fmt.Fprintf(a.Out, "%-14s role=%-8s %s@%s:%-5d in=%d out=%d routes=%d fp=%s\n",
+					srv.ID, srv.Role, srv.SSH.User, srv.Host, srv.SSH.Port,
+					len(srv.Inbounds), len(srv.Outbounds), len(srv.Routes), srv.SSH.HostKeyFingerprint)
+			}
+			return nil
+		},
+	}
+
+	// server remove
+	removeCmd := &cobra.Command{
+		Use:   "remove <id>",
+		Short: "Remove a server from network.json (fails if still referenced by links or clients)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			id := args[0]
+			netState, err := a.loadState()
+			if err != nil {
+				return err
+			}
+			_, idx := netState.FindServer(id)
+			if idx < 0 {
+				return fmt.Errorf("server %q not found", id)
+			}
+			netState.Servers = append(netState.Servers[:idx], netState.Servers[idx+1:]...)
+			if err := a.saveState(netState); err != nil {
+				return err
+			}
+			fmt.Fprintf(a.Out, "Removed server %q\n", id)
+			return nil
+		},
+	}
+
+	// server status
+	var statusAll bool
+	statusCmd := &cobra.Command{
+		Use:   "status [<id>]",
+		Short: "Check OS, load, memory, disk, proxy service, and reboot status over SSH",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			netState, err := a.loadState()
+			if err != nil {
+				return err
+			}
+			targets, err := selectServers(netState, args, statusAll)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := context.WithTimeout(cmd.Context(), 60*time.Second)
+			defer cancel()
+
+			var results []*ops.ServerStatus
+			for _, srv := range targets {
+				r, err := a.dialServer(ctx, netState, srv)
+				if err != nil {
+					return fmt.Errorf("connect %q: %w", srv.ID, err)
+				}
+				st, err := ops.GetServerStatus(ctx, srv.ID, r)
+				_ = r.Close()
+				if err != nil {
+					return err
+				}
+				results = append(results, st)
+			}
+			if a.JSONOutput {
+				return a.writeJSON(results)
+			}
+			for _, st := range results {
+				fmt.Fprintf(a.Out, "%s (%s): %s | kernel=%s | %s | load=%s | mem=%s | disk=%s | u-sing-box=%s | reboot_required=%v\n",
+					st.ServerID, st.Host, st.OSPrettyName, st.Kernel, st.Uptime,
+					st.LoadAvg, st.MemorySummary, st.DiskRootUsage, st.ProxyService, st.RebootRequired)
+			}
+			return nil
+		},
+	}
+	statusCmd.Flags().BoolVar(&statusAll, "all", false, "Query all servers in network.json")
+
+	// server updates (check / apply)
+	updatesCmd := &cobra.Command{
+		Use:   "updates",
+		Short: "Check or apply Ubuntu LTS apt updates",
+	}
+
+	var checkAll bool
+	updatesCheckCmd := &cobra.Command{
+		Use:   "check [<id>]",
+		Short: "Check available apt and security updates",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			netState, err := a.loadState()
+			if err != nil {
+				return err
+			}
+			targets, err := selectServers(netState, args, checkAll)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := context.WithTimeout(cmd.Context(), 2*time.Minute)
+			defer cancel()
+
+			var results []*ops.UpdatesInfo
+			for _, srv := range targets {
+				r, err := a.dialServer(ctx, netState, srv)
+				if err != nil {
+					return fmt.Errorf("connect %q: %w", srv.ID, err)
+				}
+				info, err := ops.CheckUpdates(ctx, srv.ID, r)
+				_ = r.Close()
+				if err != nil {
+					return err
+				}
+				results = append(results, info)
+			}
+			if a.JSONOutput {
+				return a.writeJSON(results)
+			}
+			for _, info := range results {
+				fmt.Fprintf(a.Out, "%s: %d upgradable (%d security), reboot_required=%v\n",
+					info.ServerID, info.UpgradableCount, info.SecurityCount, info.RebootRequired)
+			}
+			return nil
+		},
+	}
+	updatesCheckCmd.Flags().BoolVar(&checkAll, "all", false, "Check all servers")
+
+	var autoReboot, autoRemove bool
+	var applyWaitTimeout time.Duration
+	updatesApplyCmd := &cobra.Command{
+		Use:   "apply <id>",
+		Short: "Apply Ubuntu LTS apt upgrades non-interactively",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			serverID := args[0]
+			netState, err := a.loadState()
+			if err != nil {
+				return err
+			}
+			srv, _ := netState.FindServer(serverID)
+			if srv == nil {
+				return fmt.Errorf("server %q not found", serverID)
+			}
+			ctx, cancel := context.WithTimeout(cmd.Context(), 15*time.Minute)
+			defer cancel()
+
+			r, err := a.dialServer(ctx, netState, srv)
+			if err != nil {
+				return fmt.Errorf("connect %q: %w", srv.ID, err)
+			}
+			res, err := ops.ApplyUpdates(ctx, srv.ID, r, ops.ApplyUpdatesOptions{Autoremove: autoRemove})
+			if err != nil {
+				_ = r.Close()
+				return err
+			}
+			if autoReboot && res.RebootRequired {
+				if err := ops.RebootServer(ctx, srv.ID, r, func(dctx context.Context) (sshclient.Runner, error) {
+					return a.dialServer(dctx, netState, srv)
+				}, ops.RebootOptions{WaitTimeout: applyWaitTimeout}); err != nil {
+					return err
+				}
+				res.Rebooted = true
+			} else {
+				_ = r.Close()
+			}
+			if a.JSONOutput {
+				return a.writeJSON(res)
+			}
+			fmt.Fprintf(a.Out, "Applied updates on %s (reboot_required=%v, rebooted=%v)\n",
+				res.ServerID, res.RebootRequired, res.Rebooted)
+			return nil
+		},
+	}
+	updatesApplyCmd.Flags().BoolVar(&autoReboot, "auto-reboot", false, "Reboot automatically if /var/run/reboot-required is present")
+	updatesApplyCmd.Flags().BoolVar(&autoRemove, "autoremove", false, "Run apt-get -y autoremove after upgrade (opt-in)")
+	updatesApplyCmd.Flags().DurationVar(&applyWaitTimeout, "wait-timeout", 5*time.Minute, "Max time to wait for server reboot if --auto-reboot triggers")
+
+	updatesCmd.AddCommand(updatesCheckCmd, updatesApplyCmd)
+
+	// server reboot
+	var rebootWaitTimeout time.Duration
+	rebootCmd := &cobra.Command{
+		Use:   "reboot <id>",
+		Short: "Reboot a server via sudo and wait for SSH to come back online",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			serverID := args[0]
+			netState, err := a.loadState()
+			if err != nil {
+				return err
+			}
+			srv, _ := netState.FindServer(serverID)
+			if srv == nil {
+				return fmt.Errorf("server %q not found", serverID)
+			}
+			ctx, cancel := context.WithTimeout(cmd.Context(), rebootWaitTimeout+30*time.Second)
+			defer cancel()
+
+			r, err := a.dialServer(ctx, netState, srv)
+			if err != nil {
+				return fmt.Errorf("connect %q: %w", srv.ID, err)
+			}
+			opts := ops.RebootOptions{WaitTimeout: rebootWaitTimeout}
+			if a.RebootOptsOverride != nil {
+				opts = *a.RebootOptsOverride
+			}
+			if err := ops.RebootServer(ctx, srv.ID, r, func(dctx context.Context) (sshclient.Runner, error) {
+				return a.dialServer(dctx, netState, srv)
+			}, opts); err != nil {
+				return err
+			}
+			if a.JSONOutput {
+				return a.writeJSON(map[string]any{"server_id": srv.ID, "status": "rebooted"})
+			}
+			fmt.Fprintf(a.Out, "Server %s rebooted and is back online\n", srv.ID)
+			return nil
+		},
+	}
+	rebootCmd.Flags().DurationVar(&rebootWaitTimeout, "wait-timeout", 5*time.Minute, "Maximum time to wait for server to come back online")
+
+	serverCmd.AddCommand(addCmd, listCmd, removeCmd, statusCmd, updatesCmd, rebootCmd)
+	return serverCmd
+}
+
+func selectServers(netState *state.Network, args []string, all bool) ([]*state.Server, error) {
+	if all {
+		if len(netState.Servers) == 0 {
+			return nil, fmt.Errorf("no servers registered in network.json")
+		}
+		out := make([]*state.Server, len(netState.Servers))
+		for i := range netState.Servers {
+			out[i] = &netState.Servers[i]
+		}
+		return out, nil
+	}
+	if len(args) != 1 {
+		return nil, fmt.Errorf("specify <server-id> or --all")
+	}
+	srv, _ := netState.FindServer(args[0])
+	if srv == nil {
+		return nil, fmt.Errorf("server %q not found", args[0])
+	}
+	return []*state.Server{srv}, nil
+}
+
+func redactServersForJSON(servers []state.Server) []state.Server {
+	out := make([]state.Server, len(servers))
+	for i, srv := range servers {
+		cp := srv
+		if len(srv.Inbounds) > 0 {
+			cp.Inbounds = make([]state.Inbound, len(srv.Inbounds))
+			for j, inb := range srv.Inbounds {
+				inbCopy := inb
+				inbCopy.PrivateKey = crypto.RedactSecret(inb.PrivateKey)
+				if inb.AWG != nil {
+					awgCopy := *inb.AWG
+					awgCopy.HeaderProtectionKey = crypto.RedactSecret(awgCopy.HeaderProtectionKey)
+					inbCopy.AWG = &awgCopy
+				}
+				cp.Inbounds[j] = inbCopy
+			}
+		}
+		if len(srv.Outbounds) > 0 {
+			cp.Outbounds = make([]state.Outbound, len(srv.Outbounds))
+			for j, ob := range srv.Outbounds {
+				obCopy := ob
+				obCopy.PrivateKey = crypto.RedactSecret(ob.PrivateKey)
+				obCopy.PreSharedKey = crypto.RedactSecret(ob.PreSharedKey)
+				if ob.Peer != nil {
+					peerCopy := *ob.Peer
+					peerCopy.PreSharedKey = crypto.RedactSecret(peerCopy.PreSharedKey)
+					obCopy.Peer = &peerCopy
+				}
+				if ob.AWGServer != nil {
+					awgCopy := *ob.AWGServer
+					awgCopy.HeaderProtectionKey = crypto.RedactSecret(awgCopy.HeaderProtectionKey)
+					obCopy.AWGServer = &awgCopy
+				}
+				if ob.WARPMeta != nil {
+					wmCopy := *ob.WARPMeta
+					wmCopy.AccountID = crypto.RedactSecret(wmCopy.AccountID)
+					wmCopy.Token = crypto.RedactSecret(wmCopy.Token)
+					obCopy.WARPMeta = &wmCopy
+				}
+				cp.Outbounds[j] = obCopy
+			}
+		}
+		out[i] = cp
+	}
+	return out
+}
