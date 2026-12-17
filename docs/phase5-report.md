@@ -1,25 +1,25 @@
-# Отчёт по Фазе 5 — Нативный Cloudflare WARP API и высокоуровневые потоки
+# Phase 5 Report — Native Cloudflare WARP API & High-Level Workflows
 
-## 1. Выполненные компоненты
+## 1. Implemented Components
 
-### 1.1. Нативный клиент Cloudflare WARP (`internal/warp`)
+### 1.1. Native Cloudflare WARP Client (`internal/warp`)
 - `internal/warp/client.go`:
-  - Регистрация без внешних бинарников: генерация X25519 ключевой пары -> `POST /v0a2158/reg` -> `PATCH /v0a2158/reg/{id}` (`{"warp_enabled": true}` с `Authorization: Bearer <token>`).
-  - Декодирование `config.client_id` в 3-байтный `reserved` (`crypto.DecodeWARPClientID`).
-  - Поддержка транспорта: прямой HTTPS, `--proxy <http|https|socks5|socks5h>` и `--via-server <id>` (туннелирование HTTPS через `direct-tcpip` поверх pinned SSH-соединения).
-  - Конвертация в `state.Outbound` (`ToOutbound`):
-    - при `--obfuscate`: режим `client_only` (`Jc/Jmin/Jmax/I1` + `reserved`, без wire-мутаций `S1..S4`/`H1..H4`),
-    - без `--obfuscate`: режим `plain` с сохранением `reserved`,
-    - сохранение `WARPMeta{AccountID, Token, ClientID, CreatedAt}` для проверки уникальности WARP-аккаунтов между серверами.
-  - `ProbeEndpoints`: проверка доступности и задержки популярных WARP Anycast `IP:port` с целевого VPS по SSH с сортировкой по минимальной задержке.
-- `internal/warp/client_test.go`: тесты на `httptest.Server` (полный цикл `POST` + `PATCH` + `reserved` + `validator.Validate`), тест регистрации через SSH-туннель (`direct-tcpip`) и тест `ProbeEndpoints`.
+  - External-binary-free registration: X25519 key pair generation -> `POST /v0a2158/reg` -> `PATCH /v0a2158/reg/{id}` (`{"warp_enabled": true}` with `Authorization: Bearer <token>`).
+  - Decodes `config.client_id` into a 3-byte `reserved` array (`crypto.DecodeWARPClientID`).
+  - Transport support: direct HTTPS, `--proxy <http|https|socks5|socks5h>`, and `--via-server <id>` (HTTPS tunneled over `direct-tcpip` through a pinned SSH connection).
+  - Conversion to `state.Outbound` (`ToOutbound`):
+    - with `--obfuscate`: `client_only` mode (`Jc/Jmin/Jmax/I1` + `reserved`, without wire-mutating `S1..S4`/`H1..H4`),
+    - without `--obfuscate`: `plain` mode preserving `reserved`,
+    - stores `WARPMeta{AccountID, Token, ClientID, CreatedAt}` to enforce per-VPS WARP account uniqueness.
+  - `ProbeEndpoints`: tests reachability and latency of common WARP Anycast `IP:port` endpoints from the target VPS over SSH, sorted by lowest RTT.
+- `internal/warp/client_test.go`: `httptest.Server` tests covering full `POST` + `PATCH` + `reserved` + `validator.Validate`, SSH-tunneled registration (`direct-tcpip`), and `ProbeEndpoints`.
 
-### 1.2. Высокоуровневые CLI-потоки (`internal/cli/network.go`, `internal/cli/client.go`, `internal/cli/phase5_test.go`)
-- `awgmesh outbound generate-warp <server-id> <outbound-id> [--obfuscate] [--endpoint <ip:port>] [--proxy <url>] [--via-server <id>] [--probe] [--detour <id>] [--mtu <n>] [--ipv6]`
-- `awgmesh client add-bundle <user> --server <id> --inbound <id> --profiles warp,nl-direct,nl-warp [--psk] [--export-dir <dir>] [--qr]` — атомарное создание пакета профилей с автовычислением каскадного MTU (`1220` для single-hop, `1140` для multi-hop) и опциональным мгновенным экспортом `.conf` (`0600`) и PNG QR-кодов (`0600`).
+### 1.2. High-Level CLI Workflows (`internal/cli/network.go`, `internal/cli/client.go`, `internal/cli/phase5_test.go`)
+- `u-vpnet outbound generate-warp <server-id> <outbound-id> [--obfuscate] [--endpoint <ip:port>] [--proxy <url>] [--via-server <id>] [--probe] [--detour <id>] [--mtu <n>] [--ipv6]`
+- `u-vpnet client add-bundle <user> --server <id> --inbound <id> --profiles warp,nl-direct,nl-warp [--psk] [--export-dir <dir>] [--qr]` — atomically creates a multi-profile bundle with automatic cascade MTU computation (`1220` for single-hop, `1140` for multi-hop) and optional immediate export of `.conf` (`0600`) and PNG QR codes (`0600`).
 
-## 2. Проверка качества
+## 2. Quality Verification
 
-- `go vet ./...` — 0 замечаний.
-- `go test -race -count=1 ./...` — все пакеты PASS (`internal/warp`, `internal/cli` и др.).
-- `make build` — успешная сборка `CGO_ENABLED=0`.
+- `go vet ./...` — 0 issues.
+- `go test -race -count=1 ./...` — all packages PASS (`internal/warp`, `internal/cli`, etc.).
+- `make build` — static `CGO_ENABLED=0` build succeeds.
