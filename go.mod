@@ -1,6 +1,6 @@
 module github.com/albrys-klanky/u-vpnet
 
-go 1.26.0
+go 1.27.5
 
 require (
 	github.com/pkg/sftp v1.13.13
@@ -12,6 +12,6 @@ require (
 require (
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
 	github.com/kr/fs v0.1.0 // indirect
-	github.com/spf13/pflag v1.0.9 // indirect
+	github.com/spf13/pflag v1.1.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect
 )
