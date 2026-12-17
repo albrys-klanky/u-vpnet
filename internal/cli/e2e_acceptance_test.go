@@ -184,9 +184,9 @@ func TestE2EAcceptanceCase(t *testing.T) {
 	must(nil, "route", "add", "nl-vps", "nl-r-direct", "--inbound", "nl-awg-in", "--source-cidr", "10.20.0.2/32", "--outbound", "direct")
 	must(nil, "route", "add", "nl-vps", "nl-r-warp", "--inbound", "nl-awg-in", "--source-cidr", "10.20.0.3/32", "--outbound", "nl-warp")
 
-	// 6. Add alice's 3-profile bundle and export .conf + QR PNGs
+	// 6. Add alice's 3-profile bundle and export .conf files
 	exportDir := filepath.Join(tmp, "alice-out")
-	must(nil, "client", "add-bundle", "alice", "--server", "ru-vps", "--inbound", "ru-awg-in", "--profiles", "warp,nl-direct,nl-warp", "--export-dir", exportDir, "--qr")
+	must(nil, "client", "add-bundle", "alice", "--server", "ru-vps", "--inbound", "ru-awg-in", "--profiles", "warp,nl-direct,nl-warp", "--export-dir", exportDir)
 
 	// 7. Validate & render graph
 	must(nil, "validate")

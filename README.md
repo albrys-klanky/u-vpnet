@@ -9,7 +9,7 @@ Cross-platform Go CLI for declarative management of Ubuntu LTS (`x86-64`) VPN se
 - **Pinned SSH/SFTP Operations**: strict `host_key_fingerprint` verification (`SHA256:...`), `ssh-agent` and `key_path` auth, `ProxyJump` (with host-key pinning on every hop), and `SOCKS5` support. Zero `InsecureIgnoreHostKey`.
 - **Idempotent Deploy with Auto-Rollback**: `upload tmp (0600)` -> `u-sing-box check` -> `backup` -> `atomic mv` -> `systemctl restart` -> `healthcheck` -> automatic rollback on any failure.
 - **Native Cloudflare WARP API**: account registration (`POST/PATCH /v0a2158/reg`), `client_id -> reserved [3]uint8` decoding, `--obfuscate`, `--proxy`, `--via-server`, and `--probe`.
-- **Client Bundles & QR Codes**: `client add-bundle` with automatic cascade MTU selection (`1220` / `1140`), AmneziaWG 3.1 `.conf` export (`0600`), and terminal/PNG QR codes.
+- **Client Bundles**: `client add-bundle` with automatic cascade MTU selection (`1220` / `1140`) and AmneziaWG 3.1 `.conf` export (`0600`).
 
 ---
 
@@ -90,7 +90,7 @@ u-vpnet route add nl-vps nl-r-warp   --inbound nl-awg-in --source-cidr 10.20.0.3
 u-vpnet client add-bundle alice \
   --server ru-vps --inbound ru-awg-in \
   --profiles warp,nl-direct,nl-warp \
-  --export-dir ./out/alice --qr
+  --export-dir ./out/alice
 
 u-vpnet validate
 u-vpnet graph

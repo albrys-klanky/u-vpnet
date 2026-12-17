@@ -15,7 +15,7 @@
 
 ### 1.3. End-to-End Acceptance Case (`internal/cli/e2e_acceptance_test.go`)
 - Full end-to-end test of `RU-VPS (awg31 + client_only RU-WARP + 2 server_links) -> NL-VPS (plain + NL-WARP)` using two independent mock SSH/SFTP servers and a mock Cloudflare WARP API:
-  - `init` -> `server add --probe` -> `inbound add` -> `outbound generate-warp` -> `outbound add-link` -> `route add` -> `client add-bundle alice --export-dir ... --qr` -> `validate` -> `graph` -> `proxy render` (asserting exclusively `"type": "awg"`, zero `"type": "wireguard"`, `<redacted>` masking) -> `proxy deploy` + `proxy diff` -> `doctor` -> `state encrypt` -> `client revoke alice-warp` (transparently on encrypted state) -> `state decrypt` -> verifies revoked peer removal in rendered config.
+  - `init` -> `server add --probe` -> `inbound add` -> `outbound generate-warp` -> `outbound add-link` -> `route add` -> `client add-bundle alice --export-dir ...` -> `validate` -> `graph` -> `proxy render` (asserting exclusively `"type": "awg"`, zero `"type": "wireguard"`, `<redacted>` masking) -> `proxy deploy` + `proxy diff` -> `doctor` -> `state encrypt` -> `client revoke alice-warp` (transparently on encrypted state) -> `state decrypt` -> verifies revoked peer removal in rendered config.
 
 ### 1.4. Documentation & Cross-Platform Builds
 - Complete `/README.md` with the step-by-step Acceptance Case walkthrough.
