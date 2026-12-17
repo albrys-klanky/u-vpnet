@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/albrys-klanky/u-vpnet/internal/state"
-	qrcode "github.com/skip2/go-qrcode"
 )
 
 // RenderClientConf renders an AmneziaWG 3.1 / WireGuard client .conf file in exact
@@ -125,15 +124,6 @@ func RenderClientConf(netState *state.Network, clientID string) (string, error) 
 	return sb.String(), nil
 }
 
-// RenderQRTerminal renders a QR code suitable for ANSI terminal output.
-func RenderQRTerminal(conf string) (string, error) {
-	q, err := qrcode.New(conf, qrcode.Medium)
-	if err != nil {
-		return "", fmt.Errorf("generate QR code: %w", err)
-	}
-	return q.ToSmallString(false), nil
-}
-
 // WriteSecretFile0600 atomically writes secret data to outPath with strict 0600 permissions,
 // ensuring pre-existing files with looser permissions (e.g. 0644) are tightened to 0600.
 func WriteSecretFile0600(outPath string, data []byte) error {
@@ -173,21 +163,6 @@ func WriteSecretFile0600(outPath string, data []byte) error {
 	cleanup = false
 	if err := os.Chmod(outPath, 0o600); err != nil {
 		return fmt.Errorf("enforce 0600 on %q: %w", outPath, err)
-	}
-	return nil
-}
-
-// WriteQRPNG writes a QR code PNG file atomically with strict 0600 permissions (contains private key).
-func WriteQRPNG(conf, outPath string, size int) error {
-	if size <= 0 {
-		size = 512
-	}
-	pngBytes, err := qrcode.Encode(conf, qrcode.Medium, size)
-	if err != nil {
-		return fmt.Errorf("encode QR PNG: %w", err)
-	}
-	if err := WriteSecretFile0600(outPath, pngBytes); err != nil {
-		return fmt.Errorf("write QR PNG %q: %w", outPath, err)
 	}
 	return nil
 }

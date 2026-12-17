@@ -14,7 +14,7 @@ import (
 func (a *App) newClientCmd() *cobra.Command {
 	clientCmd := &cobra.Command{
 		Use:   "client",
-		Short: "Manage VPN end-user clients, AWG 3.1 .conf export, QR codes, and revocation",
+		Short: "Manage VPN end-user clients, AWG 3.1 .conf export, and revocation",
 	}
 
 	// client add
@@ -110,10 +110,9 @@ func (a *App) newClientCmd() *cobra.Command {
 
 	// client export
 	var exportUser, outDir string
-	var withQR bool
 	exportCmd := &cobra.Command{
 		Use:   "export [<client-id>]",
-		Short: "Export AWG 3.1 client .conf file(s) (0600) and optional terminal/PNG QR codes",
+		Short: "Export AWG 3.1 client .conf file(s) (0600)",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			net, err := a.loadState()
@@ -139,13 +138,11 @@ func (a *App) newClientCmd() *cobra.Command {
 			if len(targets) == 0 {
 				return fmt.Errorf("no active clients matched export selector")
 			}
-
 			if outDir != "" {
 				if err := os.MkdirAll(outDir, 0o700); err != nil {
 					return fmt.Errorf("create output directory %q: %w", outDir, err)
 				}
 			}
-
 			for _, cl := range targets {
 				conf, err := awg.RenderClientConf(net, cl.ID)
 				if err != nil {
@@ -157,30 +154,15 @@ func (a *App) newClientCmd() *cobra.Command {
 						return fmt.Errorf("write %q: %w", confPath, err)
 					}
 					fmt.Fprintf(a.Out, "Exported %s (0600)\n", confPath)
-					if withQR {
-						pngPath := filepath.Join(outDir, cl.ID+".png")
-						if err := awg.WriteQRPNG(conf, pngPath, 512); err != nil {
-							return err
-						}
-						fmt.Fprintf(a.Out, "Exported QR %s (0600)\n", pngPath)
-					}
 				} else {
 					fmt.Fprintf(a.Out, "### %s.conf ###\n%s\n", cl.ID, conf)
-					if withQR {
-						qr, err := awg.RenderQRTerminal(conf)
-						if err != nil {
-							return err
-						}
-						fmt.Fprintln(a.Out, qr)
-					}
 				}
 			}
 			return nil
 		},
 	}
 	exportCmd.Flags().StringVar(&exportUser, "user", "", "Export all active profiles for a user")
-	exportCmd.Flags().StringVar(&outDir, "out-dir", "", "Write 0600 .conf (and .png if --qr) files into this directory")
-	exportCmd.Flags().BoolVar(&withQR, "qr", false, "Also render QR code (terminal if no --out-dir, PNG if --out-dir)")
+	exportCmd.Flags().StringVar(&outDir, "out-dir", "", "Write 0600 .conf files into this directory")
 
 	// client revoke
 	revokeCmd := &cobra.Command{
@@ -221,7 +203,6 @@ func addClientRecord(net *state.Network, user, customID, serverID, inboundID, pr
 	if existing, _ := net.FindClient(id); existing != nil {
 		return nil, fmt.Errorf("client %q already exists", id)
 	}
-
 	allocIP, err := net.AllocateInboundIP(serverID, inboundID)
 	if err != nil {
 		return nil, err
@@ -237,12 +218,10 @@ func addClientRecord(net *state.Network, user, customID, serverID, inboundID, pr
 			return nil, err
 		}
 	}
-
 	mtu := mtuOverride
 	if mtu <= 0 {
 		mtu = inferClientMTU(net, serverID, inboundID, profile)
 	}
-
 	cl := state.Client{
 		ID:           id,
 		User:         user,
