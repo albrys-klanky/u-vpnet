@@ -15,7 +15,7 @@ Cross-platform Go CLI for declarative management of Ubuntu LTS (`x86-64`) VPN se
 
 ## Building
 
-Requires Go 1.25+ (verified with Go 1.26.0):
+Requires Go 1.27.5+:
 
 ```bash
 make build       # build for current OS -> build/u-vpnet
