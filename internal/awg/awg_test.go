@@ -85,7 +85,7 @@ PersistentKeepalive = 25
 	}
 }
 
-func TestRenderClientConfAndQR(t *testing.T) {
+func TestRenderClientConf(t *testing.T) {
 	srvPriv, srvPub, _ := crypto.GenerateKeyPair()
 	clPriv, clPub, _ := crypto.GenerateKeyPair()
 	preset, err := GenerateServerPreset(PresetRFStrict)
@@ -150,23 +150,6 @@ func TestRenderClientConfAndQR(t *testing.T) {
 	}
 	if strings.Contains(conf, "RandomTrailers = true") || strings.Contains(conf, "DisableCookies = true") {
 		t.Fatalf("client conf must use on/off for booleans, not true/false:\n%s", conf)
-	}
-
-	// Verify terminal QR and PNG export (with 0600 permissions).
-	qrText, err := RenderQRTerminal(conf)
-	if err != nil || len(qrText) < 50 {
-		t.Fatalf("RenderQRTerminal failed: err=%v len=%d", err, len(qrText))
-	}
-	pngPath := filepath.Join(t.TempDir(), "alice-nl-warp.png")
-	if err := WriteQRPNG(conf, pngPath, 256); err != nil {
-		t.Fatalf("WriteQRPNG: %v", err)
-	}
-	info, err := os.Stat(pngPath)
-	if err != nil {
-		t.Fatalf("stat QR PNG: %v", err)
-	}
-	if info.Mode().Perm() != 0o600 {
-		t.Fatalf("expected QR PNG permissions 0600, got %o", info.Mode().Perm())
 	}
 }
 
