@@ -1,13 +1,18 @@
 package cli
 
 import (
+	"context"
 	"fmt"
+	"net"
 	"os"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/albrys-klanky/u-vpnet/internal/awg"
 	"github.com/albrys-klanky/u-vpnet/internal/crypto"
 	"github.com/albrys-klanky/u-vpnet/internal/state"
+	"github.com/albrys-klanky/u-vpnet/internal/warp"
 	"github.com/spf13/cobra"
 )
 
@@ -292,7 +297,7 @@ func (a *App) newOutboundCmd() *cobra.Command {
 	addLinkCmd.Flags().StringVar(&toServer, "to-server", "", "Target server ID (required)")
 	addLinkCmd.Flags().StringVar(&toInbound, "to-inbound", "", "Target inbound ID (required)")
 	addLinkCmd.Flags().StringVar(&linkDetour, "detour", "", "Optional parent outbound tag on from-server (e.g. ru-warp)")
-	addLinkCmd.Flags().IntVar(&linkMTU, "mtu", 0, "Link MTU (defaults to network.defaults.link_mtu or 1180; must be < parent detour MTU and <= target inbound MTU)")
+	addLinkCmd.Flags().IntVar(&linkMTU, "mtu", 0, "Link MTU (defaults to network defaults.link_mtu; must be < parent detour MTU and <= target inbound MTU)")
 	addLinkCmd.Flags().StringVar(&linkMode, "mode", "", "Obfuscation mode (defaults to target inbound mode)")
 	addLinkCmd.Flags().BoolVar(&linkPSK, "psk", false, "Generate a 32-byte PreSharedKey for this link")
 	_ = addLinkCmd.MarkFlagRequired("to-server")
@@ -358,7 +363,151 @@ func (a *App) newOutboundCmd() *cobra.Command {
 		},
 	}
 
-	outboundCmd.AddCommand(importCmd, addLinkCmd, listCmd, removeCmd)
+	// outbound generate-warp
+	var warpObfuscate, warpProbe, warpIPv6 bool
+	var warpEndpoint, warpProxy, warpViaServer, warpDetour string
+	var warpMTU int
+	genWarpCmd := &cobra.Command{
+		Use:   "generate-warp <server-id> <outbound-id>",
+		Short: "Register a fresh Cloudflare WARP account via native API and add as an AWG outbound",
+		Args:  cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			serverID, outboundID := args[0], args[1]
+			netState, err := a.loadState()
+			if err != nil {
+				return err
+			}
+			srv, _ := netState.FindServer(serverID)
+			if srv == nil {
+				return fmt.Errorf("server %q not found", serverID)
+			}
+			// Pre-flight validation BEFORE performing remote WARP registration or SSH probing.
+			if existing, _ := srv.FindOutbound(outboundID); existing != nil {
+				return fmt.Errorf("outbound %q already exists on server %q", outboundID, serverID)
+			}
+			if existingInb, _ := srv.FindInbound(outboundID); existingInb != nil {
+				return fmt.Errorf("endpoint tag %q already used by inbound on server %q", outboundID, serverID)
+			}
+			if strings.TrimSpace(warpProxy) != "" && strings.TrimSpace(warpViaServer) != "" {
+				return fmt.Errorf("--proxy and --via-server cannot be used simultaneously")
+			}
+			if warpEndpoint != "" {
+				h, ps, err := net.SplitHostPort(warpEndpoint)
+				if err != nil || strings.TrimSpace(h) == "" {
+					return fmt.Errorf("invalid --endpoint %q (expected host:port)", warpEndpoint)
+				}
+				p, err := strconv.Atoi(ps)
+				if err != nil || p < 1 || p > 65535 {
+					return fmt.Errorf("invalid --endpoint port %q (must be 1..65535)", ps)
+				}
+			}
+			if warpDetour != "" {
+				if warpDetour == outboundID {
+					return fmt.Errorf("outbound %q cannot detour through itself", outboundID)
+				}
+				if parent, _ := srv.FindOutbound(warpDetour); parent == nil {
+					return fmt.Errorf("detour outbound %q not found on server %q", warpDetour, serverID)
+				}
+			}
+			var viaSrv *state.Server
+			if warpViaServer != "" {
+				viaSrv, _ = netState.FindServer(warpViaServer)
+				if viaSrv == nil {
+					return fmt.Errorf("--via-server %q not found", warpViaServer)
+				}
+			}
+
+			ctx, cancel := context.WithTimeout(cmd.Context(), 60*time.Second)
+			defer cancel()
+
+			clientOpts := warp.ClientOptions{
+				BaseURL:  a.WARPAPIBaseURL,
+				ProxyURL: warpProxy,
+			}
+
+			if viaSrv != nil {
+				viaRunner, err := a.dialServer(ctx, netState, viaSrv)
+				if err != nil {
+					return fmt.Errorf("connect --via-server %q: %w", warpViaServer, err)
+				}
+				defer viaRunner.Close()
+				clientOpts.DialContext = viaRunner.DialContext
+			}
+
+			wc, err := warp.NewClient(clientOpts)
+			if err != nil {
+				return err
+			}
+			acc, err := wc.Register(ctx)
+			if err != nil {
+				return err
+			}
+
+			endpoint := warpEndpoint
+			if warpProbe && endpoint == "" {
+				probeRunner, err := a.dialServer(ctx, netState, srv)
+				if err != nil {
+					return fmt.Errorf("connect %q for --probe: %w", srv.ID, err)
+				}
+				probes, probeErr := warp.ProbeEndpoints(ctx, probeRunner, warp.DefaultProbeEndpoints)
+				_ = probeRunner.Close()
+				if probeErr != nil {
+					return probeErr
+				}
+				for _, p := range probes {
+					if p.Reachable {
+						endpoint = p.Endpoint
+						break
+					}
+				}
+			}
+
+			mtu := warpMTU
+			if mtu <= 0 {
+				mtu = netState.Defaults.WARPMTU
+			}
+			ob, err := acc.ToOutbound(warp.OutboundOptions{
+				ID:               outboundID,
+				Detour:           warpDetour,
+				Obfuscate:        warpObfuscate,
+				EndpointOverride: endpoint,
+				MTU:              mtu,
+				IncludeIPv6:      warpIPv6,
+			})
+			if err != nil {
+				return err
+			}
+
+			srv.Outbounds = append(srv.Outbounds, *ob)
+			if err := a.saveState(netState); err != nil {
+				return err
+			}
+			if a.JSONOutput {
+				return a.writeJSON(map[string]any{
+					"server_id":        serverID,
+					"outbound_id":      ob.ID,
+					"obfuscation_mode": ob.ObfuscationMode,
+					"endpoint":         fmt.Sprintf("%s:%d", ob.Peer.Address, ob.Peer.Port),
+					"reserved":         ob.Peer.Reserved,
+					"mtu":              ob.MTU,
+					"account_id":       crypto.RedactSecret(ob.WARPMeta.AccountID),
+				})
+			}
+			fmt.Fprintf(a.Out, "Generated WARP outbound %s/%s (mode=%s, endpoint=%s:%d, reserved=%v, mtu=%d)\n",
+				serverID, ob.ID, ob.ObfuscationMode, ob.Peer.Address, ob.Peer.Port, []uint8(ob.Peer.Reserved), ob.MTU)
+			return nil
+		},
+	}
+	genWarpCmd.Flags().BoolVar(&warpObfuscate, "obfuscate", false, "Apply client-only AWG obfuscation (Jc/Jmin/Jmax/I1) while keeping reserved")
+	genWarpCmd.Flags().StringVar(&warpEndpoint, "endpoint", "", "Override WARP peer endpoint ip:port")
+	genWarpCmd.Flags().StringVar(&warpProxy, "proxy", "", "HTTP/HTTPS/SOCKS5 proxy URL for WARP API calls")
+	genWarpCmd.Flags().StringVar(&warpViaServer, "via-server", "", "Tunnel WARP API calls over SSH via a server in network.json")
+	genWarpCmd.Flags().BoolVar(&warpProbe, "probe", false, "Probe reachable WARP endpoints from target server over SSH")
+	genWarpCmd.Flags().StringVar(&warpDetour, "detour", "", "Optional parent outbound tag on the same server")
+	genWarpCmd.Flags().IntVar(&warpMTU, "mtu", 0, "Override WARP MTU (defaults to network defaults.warp_mtu)")
+	genWarpCmd.Flags().BoolVar(&warpIPv6, "ipv6", false, "Include WARP IPv6 /128 address in outbound interface")
+
+	outboundCmd.AddCommand(genWarpCmd, importCmd, addLinkCmd, listCmd, removeCmd)
 	return outboundCmd
 }
 
