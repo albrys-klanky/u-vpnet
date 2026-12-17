@@ -25,10 +25,7 @@ func (a *App) newProxyCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			comp, err := a.Registry.ForNetwork(net)
-			if err != nil {
-				return err
-			}
+			comp := a.compiler()
 			raw, err := comp.CompileServer(net, serverID)
 			if err != nil {
 				return err
