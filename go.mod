@@ -7,6 +7,7 @@ require (
 	github.com/spf13/cobra v1.10.2
 	golang.org/x/crypto v0.62.0
 	golang.org/x/net v0.65.0
+	golang.org/x/term v0.49.0
 )
 
 require (

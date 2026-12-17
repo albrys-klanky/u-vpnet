@@ -129,3 +129,32 @@ func TestServerEndpointAddrIPv6(t *testing.T) {
 		t.Fatalf("IPv6 EndpointAddr = %q, want [2001:db8::1]:51820", got)
 	}
 }
+
+func TestLoadWithPassphraseFuncSingleRead(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "network.json")
+	net := NewNetwork("single-read", EngineTypeUSingBox)
+	if err := Save(path, net, nil); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	called := false
+	loaded, wasEnc, _, err := LoadWithPassphraseFunc(path, func() (string, error) {
+		called = true
+		return "unused", nil
+	})
+	if err != nil || wasEnc || called || loaded.NetworkName != "single-read" {
+		t.Fatalf("plaintext LoadWithPassphraseFunc: loaded=%+v wasEnc=%v called=%v err=%v", loaded, wasEnc, called, err)
+	}
+
+	if err := EncryptFile(path, "topsecret", nil); err != nil {
+		t.Fatalf("EncryptFile: %v", err)
+	}
+	loaded, wasEnc, gotPass, err := LoadWithPassphraseFunc(path, func() (string, error) {
+		called = true
+		return "topsecret", nil
+	})
+	if err != nil || !wasEnc || !called || gotPass != "topsecret" || loaded.NetworkName != "single-read" {
+		t.Fatalf("encrypted LoadWithPassphraseFunc: loaded=%+v wasEnc=%v called=%v pass=%q err=%v", loaded, wasEnc, called, gotPass, err)
+	}
+}
