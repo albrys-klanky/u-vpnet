@@ -8,7 +8,9 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
+	"github.com/albrys-klanky/u-vpnet/internal/binary"
 	"github.com/albrys-klanky/u-vpnet/internal/compiler/usingbox"
 	"github.com/albrys-klanky/u-vpnet/internal/graph"
 	"github.com/albrys-klanky/u-vpnet/internal/ops"
@@ -26,11 +28,14 @@ type App struct {
 	Version string
 	Commit  string
 
-	Compiler *usingbox.Compiler
+	Compiler         *usingbox.Compiler
+	USingBoxProvider *binary.USingBoxProvider
 
-	// Optional hooks for tests to override SSH dialing or reboot timings.
-	DialServerFunc     func(ctx context.Context, net *state.Network, srv *state.Server) (sshclient.Runner, error)
-	RebootOptsOverride *ops.RebootOptions
+	// Optional hooks for tests to override SSH dialing, reboot timings, or remote proxy paths.
+	DialServerFunc          func(ctx context.Context, net *state.Network, srv *state.Server) (sshclient.Runner, error)
+	RebootOptsOverride      *ops.RebootOptions
+	ProxyPathsOverride      *ops.ProxyPaths
+	HealthcheckWaitOverride time.Duration
 
 	Out io.Writer
 	Err io.Writer
@@ -38,12 +43,13 @@ type App struct {
 
 func NewApp(version, commit string) *App {
 	return &App{
-		StatePath: "network.json",
-		Version:   version,
-		Commit:    commit,
-		Compiler:  usingbox.New(),
-		Out:       os.Stdout,
-		Err:       os.Stderr,
+		StatePath:        "network.json",
+		Version:          version,
+		Commit:           commit,
+		Compiler:         usingbox.New(),
+		USingBoxProvider: binary.NewUSingBoxProvider(),
+		Out:              os.Stdout,
+		Err:              os.Stderr,
 	}
 }
 
