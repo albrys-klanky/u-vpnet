@@ -30,10 +30,7 @@ func (a *App) newProxyCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			comp, err := a.Registry.ForNetwork(net)
-			if err != nil {
-				return err
-			}
+			comp := a.compiler()
 			raw, err := comp.CompileServer(net, serverID)
 			if err != nil {
 				return err
@@ -78,14 +75,11 @@ func (a *App) newProxyCmd() *cobra.Command {
 			if srv == nil {
 				return fmt.Errorf("server %q not found", serverID)
 			}
-			comp, err := a.Registry.ForNetwork(netState)
-			if err != nil {
-				return err
-			}
+			comp := a.compiler()
 			ctx, cancel := context.WithTimeout(cmd.Context(), 10*time.Minute)
 			defer cancel()
 
-			provider := a.BinaryProvider
+			provider := a.USingBoxProvider
 			if provider == nil {
 				provider = binary.NewUSingBoxProvider()
 			}
@@ -128,7 +122,7 @@ func (a *App) newProxyCmd() *cobra.Command {
 	deployCmd.Flags().StringVar(&binaryPath, "binary", "", "Path to prebuilt Linux amd64 u-sing-box binary")
 	deployCmd.Flags().StringVar(&releaseTag, "release", "", "GitHub release tag to download (defaults to latest)")
 	deployCmd.Flags().BoolVar(&skipUFW, "skip-ufw", false, "Do not add inbound UDP ports to ufw")
-	deployCmd.Flags().BoolVar(&applySysctl, "sysctl", false, "Apply /etc/sysctl.d/99-awgmesh-udp.conf UDP buffer tuning")
+	deployCmd.Flags().BoolVar(&applySysctl, "sysctl", false, "Apply /etc/sysctl.d/99-u-vpnet-udp.conf UDP buffer tuning")
 	deployCmd.Flags().BoolVar(&allowBuild, "allow-build", true, "Allow local Go cross-compilation fallback if no GitHub Release exists")
 
 	// proxy diff
@@ -146,10 +140,7 @@ func (a *App) newProxyCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			comp, err := a.Registry.ForNetwork(netState)
-			if err != nil {
-				return err
-			}
+			comp := a.compiler()
 			ctx, cancel := context.WithTimeout(cmd.Context(), 2*time.Minute)
 			defer cancel()
 
@@ -201,10 +192,7 @@ func (a *App) newProxyCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			comp, err := a.Registry.ForNetwork(netState)
-			if err != nil {
-				return err
-			}
+			comp := a.compiler()
 			ctx, cancel := context.WithTimeout(cmd.Context(), 5*time.Minute)
 			defer cancel()
 

@@ -6,5 +6,5 @@ coverage/
 .env*
 network.json
 network.json.bak
-.awgmesh-cache/
+.u-vpnet-cache/
 out/

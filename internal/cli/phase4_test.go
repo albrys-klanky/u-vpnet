@@ -23,7 +23,7 @@ func TestPhase4ProxyDeployDiffSyncCLI(t *testing.T) {
 		ConfigPath:  filepath.Join(remoteRoot, "etc/u-sing-box/config.json"),
 		ServiceName: "u-sing-box",
 		UnitPath:    filepath.Join(remoteRoot, "etc/systemd/system/u-sing-box.service"),
-		SysctlPath:  filepath.Join(remoteRoot, "etc/sysctl.d/99-awgmesh-udp.conf"),
+		SysctlPath:  filepath.Join(remoteRoot, "etc/sysctl.d/99-u-vpnet-udp.conf"),
 		StagingDir:  filepath.Join(remoteRoot, "tmp"),
 	}
 	_ = os.MkdirAll(paths.StagingDir, 0o700)

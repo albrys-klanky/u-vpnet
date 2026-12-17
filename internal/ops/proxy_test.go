@@ -66,7 +66,7 @@ func TestDeployDiffSyncAndRollbackAgainstMockSSH(t *testing.T) {
 		ConfigPath:  filepath.Join(remoteRoot, "etc/u-sing-box/config.json"),
 		ServiceName: "u-sing-box",
 		UnitPath:    filepath.Join(remoteRoot, "etc/systemd/system/u-sing-box.service"),
-		SysctlPath:  filepath.Join(remoteRoot, "etc/sysctl.d/99-awgmesh-udp.conf"),
+		SysctlPath:  filepath.Join(remoteRoot, "etc/sysctl.d/99-u-vpnet-udp.conf"),
 		StagingDir:  filepath.Join(remoteRoot, "tmp"),
 	}
 	_ = os.MkdirAll(paths.StagingDir, 0o700)
@@ -160,7 +160,7 @@ func TestDeployDiffSyncAndRollbackAgainstMockSSH(t *testing.T) {
 		case strings.Contains(c, "install -m 0644") && strings.Contains(c, paths.SysctlPath):
 			entries, _ := os.ReadDir(paths.StagingDir)
 			for _, e := range entries {
-				if strings.HasPrefix(e.Name(), "awgmesh-sysctl.") {
+				if strings.HasPrefix(e.Name(), "u-vpnet-sysctl.") {
 					src := filepath.Join(paths.StagingDir, e.Name())
 					if data, err := os.ReadFile(src); err == nil {
 						_ = os.WriteFile(paths.SysctlPath, data, 0o644)

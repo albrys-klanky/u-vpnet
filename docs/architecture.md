@@ -1,10 +1,10 @@
-# Архитектура `awgmesh`: модель состояния, CLI и план реализации
+# `u-vpnet` Architecture: State Model, CLI, and Implementation Plan
 
-## 1. Архитектурный обзор
+## 1. Architectural Overview
 
-`awgmesh` — кроссплатформенная CLI-утилита на Go для декларативного управления сетью VPN-серверов вокруг единого файла состояния `network.json` (Single Source of Truth).
+`u-vpnet` is a cross-platform Go CLI for declaratively managing a network of VPN servers around a single source-of-truth state file (`network.json`).
 
-По результатам Фазы 0 **основным прокси-движком выбран `albrys-klanky/u-sing-box`** (`feat/amneziawg-3.1`, база `sing-box 1.14.9`), с полным сохранением изоляции за интерфейсами `EngineCompiler` и `BinaryProvider`. Во всех сгенерированных конфигах используется **только `"type": "awg"`** (`"type": "wireguard"` не используется; чистый WireGuard — это `"type": "awg"` с отключённой обфускацией).
+`u-vpnet` targets **`albrys-klanky/u-sing-box` exclusively** (`feat/amneziawg-3.1`, based on `sing-box 1.14.9`). There is no multi-platform proxy engine abstraction. All generated server configurations use **`"type": "awg"` exclusively** (`"type": "wireguard"` is never emitted; plain WireGuard is compiled as `"type": "awg"` with obfuscation disabled).
 
 ```
 network.json (0600, atomic write, optional encryption)
@@ -12,38 +12,30 @@ network.json (0600, atomic write, optional encryption)
       ▼
 ┌───────────────────────────────────────────────────────────┐
 │ Pure Core (zero network/SSH deps)                         │
-│  state ──► validator ──► compiler.EngineCompiler          │
+│  state ──► validator ──► compiler/usingbox (u-sing-box)   │
 │  crypto    awg (3.1 presets / .conf parser / QR export)   │
 └───────────────────────────────┬───────────────────────────┘
-                                │ deterministic server config JSON + SHA-256
+                                │ deterministic u-sing-box JSON + SHA-256
                                 ▼
 ┌───────────────────────────────────────────────────────────┐
 │ Effects & Adapters                                        │
-│  binary.BinaryProvider  │  sshclient (strict host pin)    │
+│  binary (u-sing-box)    │  sshclient (strict host pin)    │
 │  warp (native API)      │  ops (OS + deploy/diff/sync)    │
 └───────────────────────────────────────────────────────────┘
 ```
 
-### Изоляция движка
+### `u-sing-box` Compiler & Binary Provider
 
-```go
-type EngineCompiler interface {
-    Name() string // "u-sing-box" (primary), extensible for future engines
-    CompileServer(net *state.Network, serverID string) ([]byte, error)
-    ValidateCapabilities(net *state.Network, serverID string) []ValidationIssue
-}
+The compiler and binary provider target `u-sing-box` directly without multi-engine dispatch or registry indirection:
 
-type BinaryProvider interface {
-    Name() string
-    Resolve(ctx context.Context, target Platform, version string) (Artifact, error)
-}
-```
+- `internal/compiler/usingbox`: deterministic `u-sing-box` JSON compiler (`CompileServer`, `ValidateCapabilities`) plus secret redaction helpers.
+- `internal/binary`: `u-sing-box` binary resolver (`Resolve`) supporting prebuilt `--binary`, verified GitHub Releases (`SHA256SUMS`), and local static cross-compilation (`CGO_ENABLED=0`).
 
 ---
 
-## 2. Схема `network.json` (`schema_version: 1`)
+## 2. `network.json` Schema (`schema_version: 1`)
 
-Логические сущности `inbounds`, `outbounds`, `routes`, `clients` сохраняются в `network.json`, а компилятор `internal/compiler/usingbox` транслирует часть графа конкретного сервера в `endpoints[]` (исключительно `"type": "awg"`) + `outbounds: [{"type": "direct"}]` + `route` + `dns`.
+Logical entities (`inbounds`, `outbounds`, `routes`, `clients`) are stored in `network.json`, and `internal/compiler/usingbox` compiles each server's slice of the graph into `u-sing-box` `endpoints[]` (exclusively `"type": "awg"`) + `outbounds: [{"type": "direct"}]` + `route` + `dns`.
 
 ```json
 {
@@ -287,23 +279,23 @@ type BinaryProvider interface {
 }
 ```
 
-### Ключевые решения схемы
-- **Единый протокол `awg` с тремя режимами обфускации (`obfuscation_mode`):**
-  - `"awg31"` — полная серверная+клиентская обфускация AWG 3.1 (`S1..S4 >= 12`, `H1..H4`, `HeaderProtectionKey`, `RandomTrailers`, `DisableCookies`, клиентские `Jc/Jmin/Jmax/I1..I5`, `ContentPaddingAddition`, тайминги).
-  - `"client_only"` — клиентская обфускация поверх чистого WG (для WARP/Proton в РФ: `Jc/Jmin/Jmax/I1..I5` + `reserved`, без `S1..S4`/`H1..H4`/`HeaderProtectionKey`/`RandomTrailers`).
-  - `"plain"` — обфускация отключена (чистый WireGuard поверх `"type": "awg"`).
-- **Профили маршрутизации (`match_profiles`):** один пользователь (`alice`) получает 3 профиля (`warp`, `nl-direct`, `nl-warp`) с уникальными `/32` из IPAM; компилятор собирает активные адреса профиля в `source_ip_cidr`.
-- **Автосинхронизация `server_link`:** при компиляции `nl-vps` компилятор сам добавляет публичные ключи и `/32` IP всех входящих `server_link` в `peers[]` его `nl-awg-in` — рассинхронизация невозможна.
+### Key Schema Decisions
+- **Unified `awg` endpoint with three obfuscation modes (`obfuscation_mode`):**
+  - `"awg31"` — full server + client AWG 3.1 obfuscation (`S1..S4 >= 12`, `H1..H4`, `HeaderProtectionKey`, `RandomTrailers`, `DisableCookies`, client `Jc/Jmin/Jmax/I1..I5`, `ContentPaddingAddition`, timings).
+  - `"client_only"` — client-side obfuscation over plain WireGuard (for WARP/Proton in DPI-filtered networks: `Jc/Jmin/Jmax/I1..I5` + `reserved`, without `S1..S4`/`H1..H4`/`HeaderProtectionKey`/`RandomTrailers`).
+  - `"plain"` — obfuscation disabled (plain WireGuard on top of `"type": "awg"`).
+- **Routing profiles (`match_profiles`):** a single user (`alice`) receives 3 profiles (`warp`, `nl-direct`, `nl-warp`), each with a unique `/32` IP from IPAM; the compiler aggregates active profile addresses into `source_ip_cidr`.
+- **Automatic `server_link` peer sync:** when compiling `nl-vps`, the compiler automatically injects the public keys and `/32` IPs of all incoming `server_link` outbounds into `nl-awg-in`'s `peers[]`—eliminating peer drift between servers.
 
 ---
 
-## 3. Структура CLI-команд (`awgmesh`)
+## 3. CLI Command Tree (`u-vpnet`)
 
-Глобальные флаги: `--state <path>` (по умолчанию `./network.json`), `--json`, `--show-secrets`.
+Global flags: `--state <path>` (default `./network.json`), `--json`, `--show-secrets`.
 
 ```text
-awgmesh
-├── init [--name <name>] [--engine u-sing-box]
+u-vpnet
+├── init [--name <name>]
 ├── validate
 ├── graph [--format ascii|dot]
 ├── doctor [--server <id>]
@@ -314,7 +306,7 @@ awgmesh
 │   ├── remove <id>
 │   ├── status [<id>|--all]
 │   ├── updates check [<id>|--all]
-│   ├── updates apply <id> [--auto-reboot]
+│   ├── updates apply <id> [--autoremove] [--auto-reboot]
 │   └── reboot <id> [--wait-timeout 5m]
 │
 ├── inbound
@@ -325,7 +317,7 @@ awgmesh
 ├── outbound
 │   ├── generate-warp <server-id> <outbound-id> [--obfuscate] [--endpoint <ip:port>] [--proxy <url>] [--via-server <id>] [--probe]
 │   ├── import <server-id> <outbound-id> --from <file.conf> --kind warp|proton|amnezia|custom [--obfuscate] [--endpoint <ip:port>] [--detour <id>]
-│   ├── add-link <from-server> <outbound-id> --to-server <id> --to-inbound <id> [--detour <id>] [--mtu 1180] [--mode plain|awg31]
+│   ├── add-link <from-server> <outbound-id> --to-server <id> --to-inbound <id> [--detour <id>] [--mtu <n>] [--mode plain|awg31]
 │   ├── list [<server-id>]
 │   └── remove <server-id> <outbound-id>
 │
@@ -354,39 +346,39 @@ awgmesh
 
 ---
 
-## 4. Уточнённый план реализации (Фазы 1–6)
+## 4. Implementation Plan (Phases 1–6)
 
-### Фаза 1 — Фундамент и чистое ядро состояния
-- Инициализация Go-модуля (`go.mod`, `cmd/awgmesh`, `internal/...`, `Makefile` с кросс-сборкой под macOS/Linux/Windows).
-- `internal/state`: схема `network.json`, атомарное чтение/запись (`0600`, `tmp + fsync + .bak + rename`), IPAM.
-- `internal/crypto`: X25519 keygen, PSK, `HeaderProtectionKey`, SHA-256, валидация SSH-фингерпринтов.
-- `internal/validator`: проверка всех инвариантов графа (уникальность ID/портов/IP/ключей, отсутствие циклов `detour` и `server_link`, правила AWG 3.1 `S1..S4 >= 12` при `HeaderProtectionKey`, непересечение `H1..H4`, строгий синтаксис CPS-тегов `<b>`/`<t>`/`<r>`/`<rc>`/`<rd>`, совместимость `reserved` только при отсутствии wire-мутаций, каскадный MTU, запрет повторного использования WARP-аккаунта, запрет `detour`+`listen_port`).
-- CLI: `init`, `validate`, `graph` + полные unit-тесты (`go test -race ./...`).
+### Phase 1 — Foundation and Pure State Core
+- Initialize Go module (`go.mod`, `cmd/u-vpnet`, `internal/...`, `Makefile` with cross-compilation for macOS/Linux/Windows).
+- `internal/state`: `network.json` schema, atomic read/write (`0600`, `tmp + fsync + .bak + rename`), IPAM.
+- `internal/crypto`: X25519 keygen, PSK, `HeaderProtectionKey`, SHA-256, SSH fingerprint validation.
+- `internal/validator`: full graph invariant checks (unique IDs/ports/IPs/keys, acyclic `detour` and `server_link` and `proxy_jump` graphs, AWG 3.1 rules `S1..S4 >= 12` with `HeaderProtectionKey`, non-overlapping `H1..H4`, strict CPS syntax `<b>`/`<t>`/`<r>`/`<rc>`/`<rd>`, `reserved` compatibility only without wire-mutating fields, cascading MTU, unique WARP accounts, `detour` + `listen_port` exclusion).
+- CLI: `init`, `validate`, `graph` + comprehensive unit tests (`go test -race ./...`).
 
-### Фаза 2 — AWG 3.1, парсер провайдеров и компилятор `u-sing-box`
-- `internal/awg`: пресеты AWG 3.1 под DPI в РФ (`rf-strict`, `rf-balanced`, `warp-obfuscate`), парсер `.conf` (Cloudflare WARP / Proton VPN / Amnezia Premium), экспорт клиентских `.conf` (`on`/`off` для булевых, PascalCase) + терминальный и PNG QR-код (`go-qrcode`).
-- `internal/compiler` + `internal/compiler/usingbox`: интерфейс `EngineCompiler`, детерминированная компиляция в `"type": "awg"` (исключительно!) для `RU-VPS`, `NL-VPS` и произвольных графов.
+### Phase 2 — AWG 3.1, Provider Parser, and `u-sing-box` Compiler
+- `internal/awg`: AWG 3.1 DPI-evasion presets (`rf-strict`, `rf-balanced`, `warp-obfuscate`), `.conf` parser (Cloudflare WARP / Proton VPN / Amnezia Premium), client `.conf` exporter (`on`/`off` booleans, PascalCase) + terminal and PNG QR codes (`go-qrcode`).
+- `internal/compiler` + `internal/compiler/usingbox`: deterministic compilation to `"type": "awg"` (exclusively) for `RU-VPS`, `NL-VPS`, and arbitrary graphs.
 - CLI: `inbound`, `outbound` (`import`, `add-link`), `route`, `client`, `proxy render`.
-- Golden-тесты Acceptance Case + автоматическая валидация через `u-sing-box check`.
+- Acceptance-case tests + automatic verification via `u-sing-box check`.
 
-### Фаза 3 — Безопасный SSH/SFTP и управление ОС Ubuntu LTS
-- `internal/sshclient`: строгий `HostKeyCallback` по `SHA256:...`, `ssh-agent` / `key_path`, `ProxyJump` / SOCKS5, SFTP-загрузка (`0600`), аккуратный `sudo`.
-- `internal/ops` (ОС): `server add`, `status`, `updates check`, `updates apply` (`DEBIAN_FRONTEND=noninteractive apt-get`), `reboot` с ожиданием возврата.
-- Интеграционные тесты на локальном mock SSH/SFTP сервере (включая негативный тест на блокировку MitM).
+### Phase 3 — Secure SSH/SFTP and Ubuntu LTS OS Operations
+- `internal/sshclient`: strict `HostKeyCallback` pinned to `SHA256:...`, `ssh-agent` / `key_path`, `ProxyJump` / SOCKS5, SFTP upload (`0600`), safe `sudo`.
+- `internal/ops` (OS): `server add`, `status`, `updates check`, `updates apply` (`DEBIAN_FRONTEND=noninteractive apt-get`), `reboot` with boot verification.
+- Integration tests against a local mock SSH/SFTP server (including a negative MitM host-key mismatch test).
 
-### Фаза 4 — `BinaryProvider`, деплой, drift detection и безопасный sync
-- `internal/binary`: интерфейс `BinaryProvider` с 3 режимами для `u-sing-box`:
-  1. локальная кросс-компиляция (`CGO_ENABLED=0 GOOS=linux GOARCH=amd64 -tags with_gvisor,with_awg`, кэш + SHA-256, пиннинг коммита `u-sing-box`);
-  2. локальный предсобранный бинарник (`--binary`);
-  3. скачивание из GitHub Releases `albrys-klanky/u-sing-box` с проверкой `SHA256SUMS` (как только выйдут релизы `v*-u.*` по PR #12).
-- `internal/ops` (прокси): `proxy deploy` (установка бинарника, systemd unit с hardening, опционально `ufw` только на нужные UDP-порты без касания SSH и `sysctl` UDP-буферы), `proxy diff` (SHA-256 + unified diff с маскированием секретов), `proxy sync` (`tmp 0600` -> `u-sing-box check` -> `backup` -> `mv` -> `restart` -> healthcheck -> auto-rollback).
+### Phase 4 — `u-sing-box` Binary Resolver, Deploy, Drift Detection, and Safe Sync
+- `internal/binary`: `u-sing-box` binary resolver with 3 modes:
+  1. local static cross-compilation (`CGO_ENABLED=0 GOOS=linux GOARCH=amd64 -tags with_gvisor,with_awg`, local cache + SHA-256, pinned `u-sing-box` commit);
+  2. local prebuilt binary (`--binary`);
+  3. downloading from `albrys-klanky/u-sing-box` GitHub Releases with `SHA256SUMS` verification.
+- `internal/ops` (proxy): `proxy deploy` (binary install, hardened systemd unit, optional `ufw` UDP-only port allowlist without touching SSH, optional `sysctl` UDP buffers), `proxy diff` (SHA-256 + secret-redacted unified diff), `proxy sync` (`tmp 0600` -> `u-sing-box check` -> `backup` -> atomic `mv` -> `restart` -> healthcheck -> auto-rollback).
 
-### Фаза 5 — Нативный Cloudflare WARP API и высокоуровневые потоки
-- `internal/warp`: нативная регистрация (`POST /v0a2158/reg` + `PATCH /v0a2158/reg/{id}` с `warp_enabled: true`), декодирование `client_id` -> 3-байтный `reserved`, `--proxy` и `--via-server <id>`, переопределение `endpoint`, опциональный `probe` доступных WARP IP:port с целевого VPS.
+### Phase 5 — Native Cloudflare WARP API and High-Level Workflows
+- `internal/warp`: native registration (`POST /v0a2158/reg` + `PATCH /v0a2158/reg/{id}` with `warp_enabled: true`), `client_id` -> 3-byte `reserved` decoding, `--proxy` and `--via-server <id>`, `--endpoint` override, optional `--probe` of reachable WARP IP:port endpoints from the target VPS.
 - `outbound generate-warp`, `outbound import --obfuscate`, `client add-bundle`, `client export --qr`, `client revoke`.
 
-### Фаза 6 — Hardening, диагностика и документация
-- Опциональное шифрование `network.json` (Argon2id + AES-256-GCM / `age`, `state encrypt`/`decrypt`).
-- `doctor` / `diagnose` (проверка ОС, systemd, UDP-портов, MTU, доступности WARP endpoint, дрейфа конфигов).
-- Полный `README.md` с пошаговым примером Acceptance Case (`RU-VPS -> RU-WARP -> NL-VPS -> NL-WARP`) и гайдом по добавлению новых адаптеров движка.
-- Финальный прогон `go test -race ./...` и кроссплатформенная сборка.
+### Phase 6 — Hardening, Diagnostics, and Documentation
+- Optional at-rest encryption of `network.json` (Argon2id + AES-256-GCM, `state encrypt`/`decrypt`).
+- `doctor` diagnostics (OS, systemd, UDP ports, MTU, config drift).
+- Complete `README.md` with a step-by-step Acceptance Case walkthrough (`RU-VPS -> RU-WARP -> NL-VPS -> NL-WARP`).
+- Final `go test -race ./...` run and 5-platform static cross-compilation.

@@ -305,7 +305,7 @@ func TestCompileAcceptanceCaseDeterministicAndAWGOnly(t *testing.T) {
 	}
 
 	// Live engine verification with u-sing-box check if binary is available.
-	bin := os.Getenv("AWGMESH_USINGBOX_BIN")
+	bin := os.Getenv("UVPNET_USINGBOX_BIN")
 	if bin == "" {
 		if _, err := os.Stat("/tmp/spike/u-sing-box-awg/bin/u-sing-box"); err == nil {
 			bin = "/tmp/spike/u-sing-box-awg/bin/u-sing-box"

@@ -1,7 +1,6 @@
 package binary
 
 import (
-	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -24,10 +23,10 @@ type Artifact struct {
 	Source  string `json:"source"` // "local-binary", "cache", "github-release", "local-build"
 }
 
-// ResolveOptions controls how BinaryProvider locates or builds the proxy binary.
+// ResolveOptions controls how USingBoxProvider locates or builds the u-sing-box binary.
 type ResolveOptions struct {
 	LocalBinary string // Explicit prebuilt binary path (--binary)
-	CacheDir    string // Local cache directory (defaults to ~/.cache/awgmesh/bin)
+	CacheDir    string // Local cache directory (defaults to ~/.cache/u-vpnet/bin)
 	Commit      string // Pinned git commit for local build / cache key
 	Ref         string // Git ref (branch/tag) for local build
 	ReleaseTag  string // Explicit GitHub release tag (or "latest")
@@ -37,18 +36,12 @@ type ResolveOptions struct {
 	AllowBuild  bool   // Fallback to local Go cross-compilation if release unavailable
 }
 
-// BinaryProvider isolates obtaining a verified proxy engine binary behind a clean adapter interface.
-type BinaryProvider interface {
-	Name() string
-	Resolve(ctx context.Context, target Platform, opts ResolveOptions) (Artifact, error)
-}
-
-// DefaultCacheDir returns ~/.cache/awgmesh/bin (or os.TempDir fallback).
+// DefaultCacheDir returns ~/.cache/u-vpnet/bin (or os.TempDir fallback).
 func DefaultCacheDir() string {
 	if base, err := os.UserCacheDir(); err == nil && base != "" {
-		return filepath.Join(base, "awgmesh", "bin")
+		return filepath.Join(base, "u-vpnet", "bin")
 	}
-	return filepath.Join(os.TempDir(), "awgmesh-bin-cache")
+	return filepath.Join(os.TempDir(), "u-vpnet-bin-cache")
 }
 
 // ValidatePlatform checks OS/Arch fields.

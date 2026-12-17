@@ -10,6 +10,7 @@ import (
 
 	"github.com/albrys-klanky/u-vpnet/internal/binary"
 	"github.com/albrys-klanky/u-vpnet/internal/compiler"
+	"github.com/albrys-klanky/u-vpnet/internal/compiler/usingbox"
 	"github.com/albrys-klanky/u-vpnet/internal/crypto"
 	"github.com/albrys-klanky/u-vpnet/internal/sshclient"
 	"github.com/albrys-klanky/u-vpnet/internal/state"
@@ -21,7 +22,7 @@ const (
 	DefaultRemoteConfigPath  = "/etc/u-sing-box/config.json"
 	DefaultRemoteServiceName = "u-sing-box"
 	DefaultSystemdUnitPath   = "/etc/systemd/system/u-sing-box.service"
-	DefaultSysctlPath        = "/etc/sysctl.d/99-awgmesh-udp.conf"
+	DefaultSysctlPath        = "/etc/sysctl.d/99-u-vpnet-udp.conf"
 )
 
 // ProxyPaths allows tests to relocate remote filesystem paths (defaults to production /usr/local/bin & /etc/u-sing-box).
@@ -111,7 +112,7 @@ type SyncResult struct {
 func RenderSystemdUnit(paths ProxyPaths) string {
 	paths = paths.withDefaults()
 	return fmt.Sprintf(`[Unit]
-Description=u-sing-box AmneziaWG 3.1 Proxy Service (managed by awgmesh)
+Description=u-sing-box AmneziaWG 3.1 Proxy Service (managed by u-vpnet)
 After=network-online.target nss-lookup.target
 Wants=network-online.target
 
@@ -144,7 +145,7 @@ WantedBy=multi-user.target
 
 // RenderSysctlUDP returns UDP buffer tuning suitable for high-throughput AWG tunnels.
 func RenderSysctlUDP() string {
-	return `# Managed by awgmesh — UDP socket buffer tuning for AmneziaWG 3.1
+	return `# Managed by u-vpnet — UDP socket buffer tuning for AmneziaWG 3.1
 net.core.rmem_max = 16777216
 net.core.wmem_max = 16777216
 net.core.rmem_default = 2097152
@@ -154,7 +155,7 @@ net.core.wmem_default = 2097152
 
 // DeployProxy installs u-sing-box binary, hardened systemd unit, optional ufw UDP rules & sysctl,
 // and executes a safe SyncProxy for the server's compiled configuration.
-func DeployProxy(ctx context.Context, netState *state.Network, serverID string, comp compiler.EngineCompiler, r sshclient.Runner, opts DeployOptions) (*DeployResult, error) {
+func DeployProxy(ctx context.Context, netState *state.Network, serverID string, comp *usingbox.Compiler, r sshclient.Runner, opts DeployOptions) (*DeployResult, error) {
 	srv, _ := netState.FindServer(serverID)
 	if srv == nil {
 		return nil, fmt.Errorf("server %q not found", serverID)
@@ -236,7 +237,7 @@ systemctl enable %s`,
 		ufwCheck, err := r.RunSudo(ctx, "command -v ufw >/dev/null 2>&1 && ufw status | head -n1 || echo inactive")
 		if err == nil && strings.Contains(strings.ToLower(ufwCheck.Stdout), "active") && !strings.Contains(strings.ToLower(ufwCheck.Stdout), "inactive") {
 			for _, port := range ports {
-				allowCmd := fmt.Sprintf("ufw allow %d/udp comment %s", port, sshclient.ShellQuote("awgmesh"))
+				allowCmd := fmt.Sprintf("ufw allow %d/udp comment %s", port, sshclient.ShellQuote("u-vpnet"))
 				if _, err := r.RunSudo(ctx, allowCmd); err != nil {
 					return nil, fmt.Errorf("ufw allow %d/udp on %s: %w", port, serverID, err)
 				}
@@ -248,7 +249,7 @@ systemctl enable %s`,
 
 	// 4. Optional sysctl UDP buffer tuning.
 	if opts.ApplySysctl {
-		stagedSysctl := path.Join(paths.StagingDir, fmt.Sprintf("awgmesh-sysctl.%d", time.Now().UnixNano()))
+		stagedSysctl := path.Join(paths.StagingDir, fmt.Sprintf("u-vpnet-sysctl.%d", time.Now().UnixNano()))
 		if err := r.UploadBytes(ctx, stagedSysctl, []byte(RenderSysctlUDP()), 0o644); err != nil {
 			return nil, fmt.Errorf("upload sysctl config: %w", err)
 		}
@@ -282,7 +283,7 @@ sysctl --system >/dev/null`,
 
 // DiffProxy compares the deterministically compiled local server config against the remote server config,
 // redacting secrets unless showSecrets is true.
-func DiffProxy(ctx context.Context, netState *state.Network, serverID string, comp compiler.EngineCompiler, r sshclient.Runner, showSecrets bool, paths ProxyPaths) (*DiffResult, error) {
+func DiffProxy(ctx context.Context, netState *state.Network, serverID string, comp *usingbox.Compiler, r sshclient.Runner, showSecrets bool, paths ProxyPaths) (*DiffResult, error) {
 	paths = paths.withDefaults()
 	localRaw, err := comp.CompileServer(netState, serverID)
 	if err != nil {
@@ -336,7 +337,7 @@ func DiffProxy(ctx context.Context, netState *state.Network, serverID string, co
 
 // SyncProxy performs idempotent, rollback-safe configuration deployment:
 // upload tmp (0600) -> u-sing-box check -> backup -> atomic mv -> systemctl restart -> healthcheck -> auto-rollback on error.
-func SyncProxy(ctx context.Context, netState *state.Network, serverID string, comp compiler.EngineCompiler, r sshclient.Runner, opts SyncOptions) (*SyncResult, error) {
+func SyncProxy(ctx context.Context, netState *state.Network, serverID string, comp *usingbox.Compiler, r sshclient.Runner, opts SyncOptions) (*SyncResult, error) {
 	paths := opts.Paths.withDefaults()
 	if opts.HealthcheckWait <= 0 {
 		opts.HealthcheckWait = 2 * time.Second

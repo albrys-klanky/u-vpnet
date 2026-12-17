@@ -6,17 +6,7 @@ import (
 	"fmt"
 
 	"github.com/albrys-klanky/u-vpnet/internal/crypto"
-	"github.com/albrys-klanky/u-vpnet/internal/state"
-	"github.com/albrys-klanky/u-vpnet/internal/validator"
 )
-
-// EngineCompiler isolates proxy-engine JSON compilation behind a clean adapter interface,
-// enabling future engines without changing core network state or CLI commands.
-type EngineCompiler interface {
-	Name() string
-	CompileServer(net *state.Network, serverID string) ([]byte, error)
-	ValidateCapabilities(net *state.Network, serverID string) []validator.Issue
-}
 
 var secretJSONKeys = map[string]bool{
 	"private_key":           true,

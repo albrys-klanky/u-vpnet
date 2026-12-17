@@ -141,7 +141,7 @@ func WriteSecretFile0600(outPath string, data []byte) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create output dir: %w", err)
 	}
-	tmp, err := os.CreateTemp(dir, ".awgmesh-secret-*.tmp")
+	tmp, err := os.CreateTemp(dir, ".u-vpnet-secret-*.tmp")
 	if err != nil {
 		return fmt.Errorf("create temp file for %q: %w", outPath, err)
 	}

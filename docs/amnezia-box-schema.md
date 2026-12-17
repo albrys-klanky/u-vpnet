@@ -1,100 +1,100 @@
-# Спецификация JSON-конфигурации движка (`u-sing-box` — основной; `amnezia-box` — аудит)
+# `u-sing-box` JSON Configuration Specification
 
-> **Принятое решение (Фаза 0):**
-> - **Основной движок:** `github.com/albrys-klanky/u-sing-box` (ветка `feat/amneziawg-3.1`, коммит `c6a5c16cf42b9d086c8e090331c082b4281ce626`, PR #2)
-> - **Upstream-база:** `sing-box 1.14.9`, `go 1.26.0`, `github.com/albrys-klanky/u-wireguard-go v0.0.8-0.20261214164431-c850776d190d`
-> - **Сборка:** `CGO_ENABLED=0 GOOS=linux GOARCH=amd64`, минимальные теги `with_gvisor,with_awg` (или полный набор из `scripts/build-awg-linux-amd64.sh` с `+with_awg`)
-> - **Единый тип эндпоинта:** во всей сети используется **только `"type": "awg"`** (`"type": "wireguard"` **не используется**; чистый WireGuard реализуется как `"type": "awg"` с отключённой обфускацией).
-
----
-
-## 1. Почему отклонён стоковый `amnezia-vpn/amnezia-box v1.260910.0` (аудит Фазы 0)
-
-Проверка исходников `amnezia-vpn/amnezia-box` (`v1.260910.0`, `1672448`, `amneziawg-go/v3 v3.1.20260828`) и живые запуски выявили 4 критических дефекта в его реализации `"type": "awg"`:
-
-1. **Игнорирование `listen_port`:** `transport/awg/bind.go:33-85` передаёт порт в `DefaultDialer.ListenPacket`, но `common/dialer/default.go:302-312` игнорирует `destination.Port` и открывает эфемерный порт.
-2. **Отсутствие inbound-маршрутизации:** `Endpoint.NewConnectionEx` / `NewPacketConnectionEx` (`protocol/awg/endpoint.go:217-259`) не подключены; `transport/awg/tun_network.go:24` использует клиентский `netstack.CreateNetTUN` без gVisor `NewTCPForwarder`/`NewUDPForwarder`.
-3. **Сломанный `detour`:** `awg -> detour -> wireguard` падает с `SIGSEGV` (`b.ctx == nil` в `transport/awg/bind.go:27-34`), `awg -> detour -> awg` падает при старте (`connect udp [::]:0: no route to host`).
-4. **Ограничения клиента:** нет поля `reserved` в `AwgPeerOptions`, `RemoteIsDomain: false` (не резолвит домены), `useIntegratedTun` в camelCase без `omitempty`, ключ `preshared_key` (слитно).
+> **Phase 0 Decision:**
+> - **Proxy engine:** `github.com/albrys-klanky/u-sing-box` (branch `feat/amneziawg-3.1`, commit `c6a5c16cf42b9d086c8e090331c082b4281ce626`, PR #2) — `u-vpnet` uses `u-sing-box` exclusively.
+> - **Upstream base:** `sing-box 1.14.9`, `go 1.26.0`, `github.com/albrys-klanky/u-wireguard-go v0.0.8-0.20261214164431-c850776d190d`
+> - **Build:** `CGO_ENABLED=0 GOOS=linux GOARCH=amd64`, minimum build tags `with_gvisor,with_awg` (or the full tag set from `scripts/build-awg-linux-amd64.sh` with `+with_awg`)
+> - **Single endpoint type:** the entire network uses **`"type": "awg"` exclusively** (`"type": "wireguard"` is **never** used; plain WireGuard is represented as `"type": "awg"` with obfuscation disabled).
 
 ---
 
-## 2. Схема `"type": "awg"` в `u-sing-box` (`option/awg.go`, `protocol/awg/endpoint.go`, `transport/awg/endpoint.go`)
+## 1. Why Stock `amnezia-vpn/amnezia-box v1.260910.0` Was Rejected (Phase 0 Audit)
 
-`u-sing-box` реализует полноценный двусторонний `sing-box 1.14.9` endpoint (`C.TypeAWG = "awg"`):
-- `transport/awg/device_stack.go`: gVisor stack с `NewTCPForwarder`, `NewUDPForwarder`, `NewICMPForwarder` и `Handler: ep` -> полноценный серверный inbound с `metadata.Source` и `source_ip_cidr`.
-- `transport/awg/endpoint.go:468-503`: прямой режим использует `conn.NewStdNetBind` (точный `listen_port`), режим `detour` использует `ClientBind` -> полноценный вложенный `awg -> detour -> awg`.
-- `protocol/awg/endpoint.go:61-63`: жёсткая проверка конфликта `listen_port` и `detour`.
-- `transport/awg/endpoint.go:108-116`: `peers[].reserved` (`[3]uint8`) поддерживается нативно и **совместим с клиентской обфускацией (`jc`, `jmin`, `jmax`, `i1..i5`, тайминги)**, запрещён только совместно с wire-мутацией (`s1..s4 > 0`, кастомные `h1..h4`, `header_protection_key`, `random_trailers`).
+Source inspection of `amnezia-vpn/amnezia-box` (`v1.260910.0`, `1672448`, `amneziawg-go/v3 v3.1.20260828`) and live test runs uncovered 4 critical blockers in its `"type": "awg"` implementation:
 
-### 2.1. Поля `AWGEndpointOptions` (`option/awg.go:17-58`)
+1. **Ignored `listen_port`:** `transport/awg/bind.go:33-85` passes the port to `DefaultDialer.ListenPacket`, but `common/dialer/default.go:302-312` ignores `destination.Port` and binds an ephemeral port instead.
+2. **Missing inbound routing:** `Endpoint.NewConnectionEx` / `NewPacketConnectionEx` (`protocol/awg/endpoint.go:217-259`) are never wired up; `transport/awg/tun_network.go:24` uses a client-only `netstack.CreateNetTUN` without gVisor `NewTCPForwarder`/`NewUDPForwarder`.
+3. **Broken `detour`:** `awg -> detour -> wireguard` panics with `SIGSEGV` (`b.ctx == nil` in `transport/awg/bind.go:27-34`), and `awg -> detour -> awg` fails on startup (`connect udp [::]:0: no route to host`).
+4. **Client limitations:** no `reserved` field in `AwgPeerOptions`, hardcoded `RemoteIsDomain: false` (no domain resolution), camelCase `useIntegratedTun` without `omitempty`, and `preshared_key` without an underscore.
 
-| JSON-поле | Go-тип | Обязательно | Примечания |
+---
+
+## 2. `"type": "awg"` Schema in `u-sing-box` (`option/awg.go`, `protocol/awg/endpoint.go`, `transport/awg/endpoint.go`)
+
+`u-sing-box` implements a full bidirectional `sing-box 1.14.9` endpoint (`C.TypeAWG = "awg"`):
+- `transport/awg/device_stack.go`: gVisor stack with `NewTCPForwarder`, `NewUDPForwarder`, `NewICMPForwarder`, and `Handler: ep` -> full server inbound with `metadata.Source` and `source_ip_cidr` matching.
+- `transport/awg/endpoint.go:468-503`: direct mode uses `conn.NewStdNetBind` (exact `listen_port`), while `detour` mode uses `ClientBind` -> native nested `awg -> detour -> awg`.
+- `protocol/awg/endpoint.go:61-63`: strict rejection of simultaneous `listen_port` and `detour`.
+- `transport/awg/endpoint.go:108-116`: `peers[].reserved` (`[3]uint8`) is natively supported and **compatible with client-side obfuscation (`jc`, `jmin`, `jmax`, `i1..i5`, timings)**; forbidden only when combined with wire-mutating fields (`s1..s4 > 0`, custom `h1..h4`, `header_protection_key`, `random_trailers`).
+
+### 2.1. `AWGEndpointOptions` Fields (`option/awg.go:17-58`)
+
+| JSON Field | Go Type | Required | Notes |
 |---|---|---|---|
-| `type` | `string` | да | Всегда `"awg"` |
-| `tag` | `string` | да | Уникальный тег эндпоинта |
-| `system` | `bool` | нет | По умолчанию `false` (опускать -> userspace gVisor stack) |
-| `name` | `string` | нет | Имя интерфейса (только при `system: true`) |
-| `private_key` | `string` | да | 32-byte X25519 ключ в Base64 |
-| `address` | `[]string` | да | Список CIDR (`["10.10.0.1/24"]`, `["172.16.0.2/32"]`) |
-| `mtu` | `uint32` | нет | Если `0`: `1408` (или `max(1280, 1408-s4)`). Задаём явно по каскаду: WARP `1280`, link поверх WARP `1180` |
-| `listen_port` | `uint16` | нет | UDP-порт сервера; запрещён одновременно с `detour` |
-| `detour` | `string` | нет | Из `DialerOptions` — тег родительского `awg`-эндпоинта |
-| `domain_resolver` | `string\|obj` | нет | Из `DialerOptions` — DNS-резолвер, если `peers[].address` домен |
-| `udp_timeout` | `string` | нет | Таймаут NAT UDP (напр. `"5m"`) |
-| `workers` | `int` | нет | Число воркеров шифрования |
-| `jc` | `uint16` | нет | Число junk-пакетов перед handshake (клиентская опция, рек. `4-12`) |
-| `jmin`, `jmax` | `uint16` | нет | Размеры junk-пакетов: `jmin <= jmax`, если `jc > 0` то `jmax > 0`, `jmax <= MaxMessageSize - overhead` |
-| `s1`, `s2`, `s3`, `s4` | `uint16` | нет | Серверный префикс-паддинг. При `header_protection_key != ""` **все четыре обязаны быть `>= 12`** (`transport/awg/endpoint.go:257-262`). Для чистого WG опускать (`0`) |
-| `h1`, `h2`, `h3`, `h4` | `*AWGUint32Range` | нет | JSON-число (`1`) или строка (`"1"`, `"100-200"`). Не должны содержать `0` и не должны пересекаться (`endpoint.go:199-235`). При `header_protection_key + random_trailers` рекомендуется `"1"`, `"2"`, `"3"`, `"4"` |
-| `i1`..`i5` | `string` | нет | CPS-сигнатуры перед handshake (клиентская опция). Валидатор `u-sing-box` (`transport/awg/endpoint.go:422-442`) допускает **строго**: `<b 0x...>` (чётное число hex), `<t>`, `<r N>`, `<rc N>`, `<rd N>` (`N` в `1..1000`). **Теги `<c>`, `<d>`, `<ds>`, `<dz>` отвергаются!** |
-| `header_protection_key` | `string` | нет | 32-byte ChaCha20 ключ в Base64 (не все нули; серверная опция, должна совпадать на обеих сторонах) |
-| `content_padding_addition` | `*AWGUint16Range` | нет | Число или `"min-max"` (клиентская опция; рек. на обеих сторонах в AWG-туннелях) |
-| `rekey_after_time`, `rekey_timeout`, `reject_after_time`, `keepalive_timeout`, `max_handshake_attempts` | `*AWGUint16Range` | нет | Число, `"min-max"` или `"(off)"` |
-| `random_trailers` | `bool` | нет | Серверная опция; должна совпадать на клиенте и сервере. Рекомендуется `s1 == s2 == s3 == s4 >= 12` и точечные `h1..h4 = "1".."4"` |
-| `disable_cookies` | `bool` | нет | Серверная опция; отключает Cookie Reply под нагрузкой |
-| `peers` | `[]AWGPeer` | нет | Список пиров |
+| `type` | `string` | yes | Always `"awg"` |
+| `tag` | `string` | yes | Unique endpoint tag |
+| `system` | `bool` | no | Defaults to `false` (omit for userspace gVisor stack) |
+| `name` | `string` | no | Interface name (only when `system: true`) |
+| `private_key` | `string` | yes | 32-byte Base64 X25519 private key |
+| `address` | `[]string` | yes | List of CIDRs (`["10.10.0.1/24"]`, `["172.16.0.2/32"]`) |
+| `mtu` | `uint32` | no | Defaults to `1408` (or `max(1280, 1408-s4)`). Set explicitly along the cascade: WARP `1280`, server link over WARP `1180` |
+| `listen_port` | `uint16` | no | Server UDP listen port; forbidden when `detour` is set |
+| `detour` | `string` | no | From `DialerOptions` — tag of the parent `awg` endpoint |
+| `domain_resolver` | `string\|obj` | no | From `DialerOptions` — DNS resolver tag when `peers[].address` is a domain |
+| `udp_timeout` | `string` | no | UDP NAT timeout (e.g. `"5m"`) |
+| `workers` | `int` | no | Number of crypto worker goroutines |
+| `jc` | `uint16` | no | Number of junk packets before handshake (client option, recommended `4-12`) |
+| `jmin`, `jmax` | `uint16` | no | Junk packet size bounds: `jmin <= jmax`, `jmax > 0` when `jc > 0`, `jmax <= MaxMessageSize - overhead` |
+| `s1`, `s2`, `s3`, `s4` | `uint16` | no | Server prefix padding. When `header_protection_key != ""`, **all four must be `>= 12`** (`transport/awg/endpoint.go:257-262`). Omit (`0`) for plain WireGuard |
+| `h1`, `h2`, `h3`, `h4` | `*AWGUint32Range` | no | JSON number (`1`) or string (`"1"`, `"100-200"`). Must not include `0` and must not overlap (`endpoint.go:199-235`). With `header_protection_key + random_trailers`, `"1"`, `"2"`, `"3"`, `"4"` is recommended |
+| `i1`..`i5` | `string` | no | Pre-handshake CPS signatures (client option). The `u-sing-box` validator (`transport/awg/endpoint.go:422-442`) strictly accepts: `<b 0x...>` (even hex length), `<t>`, `<r N>`, `<rc N>`, `<rd N>` (`N` in `1..1000`). **Tags `<c>`, `<d>`, `<ds>`, `<dz>` are rejected.** |
+| `header_protection_key` | `string` | no | 32-byte Base64 ChaCha20 key (non-zero; server option, must match on both sides) |
+| `content_padding_addition` | `*AWGUint16Range` | no | Number or `"min-max"` (client option; recommended on both sides for AWG tunnels) |
+| `rekey_after_time`, `rekey_timeout`, `reject_after_time`, `keepalive_timeout`, `max_handshake_attempts` | `*AWGUint16Range` | no | Number, `"min-max"`, or `"(off)"` |
+| `random_trailers` | `bool` | no | Server option; must match on client and server. Recommended: `s1 == s2 == s3 == s4 >= 12` with single-value `h1..h4 = "1".."4"` |
+| `disable_cookies` | `bool` | no | Server option; disables Cookie Reply under load |
+| `peers` | `[]AWGPeer` | no | List of peers |
 
-### 2.2. Поля `AWGPeer` (`option/awg.go:60-68`)
+### 2.2. `AWGPeer` Fields (`option/awg.go:60-68`)
 
-| JSON-поле | Go-тип | Примечания |
+| JSON Field | Go Type | Notes |
 |---|---|---|
-| `address` | `string` | IP-адрес или домен (пусто для входящих клиентских пиров) |
-| `port` | `uint16` | Порт удалённого пира (0 для входящих клиентских пиров) |
-| `public_key` | `string` | Base64 X25519 публичный ключ (32 байта) |
-| `pre_shared_key` | `string` | **С подчёркиванием** (`pre_shared_key`), Base64 32 байта |
-| `allowed_ips` | `[]string` | Список CIDR (обязателен для каждого пира) |
-| `persistent_keepalive_interval` | `*AWGUint16Range` | Число (`25`) или диапазон (`"20-30"`) |
-| `reserved` | `[]uint8` | Ровно 3 байта (`[225, 243, 217]`) для Cloudflare WARP; разрешено в чистом WG и при клиентской обфускации (`jc`/`jmin`/`jmax`/`i1..i5`), запрещено при `s1..s4`/`h1..h4`/`header_protection_key`/`random_trailers` |
+| `address` | `string` | Peer IP address or domain (empty for incoming client peers) |
+| `port` | `uint16` | Remote peer port (`0` for incoming client peers) |
+| `public_key` | `string` | 32-byte Base64 X25519 public key |
+| `pre_shared_key` | `string` | **With underscore** (`pre_shared_key`), 32-byte Base64 |
+| `allowed_ips` | `[]string` | List of CIDRs (required for every peer) |
+| `persistent_keepalive_interval` | `*AWGUint16Range` | Number (`25`) or range (`"20-30"`) |
+| `reserved` | `[]uint8` | Exactly 3 bytes (`[225, 243, 217]`) for Cloudflare WARP; allowed in plain WireGuard and client-side obfuscation (`jc`/`jmin`/`jmax`/`i1..i5`), forbidden with `s1..s4`/`h1..h4`/`header_protection_key`/`random_trailers` |
 
-### 2.3. Режимы `"type": "awg"`
+### 2.3. `"type": "awg"` Operating Modes
 
-1. **Полный AWG 3.1 (сервер + клиенты, `ru-awg-in`):** `s1..s4 >= 12` (равные), `h1..h4 = "1".."4"`, `header_protection_key`, `random_trailers: true`, `disable_cookies: true`; на клиентах дополнительно `jc`, `jmin`, `jmax`, `i1`, `content_padding_addition`, рандомизированные тайминги.
-2. **Чистый WG + клиентская обфускация AWG (`ru-warp`):** `s1..s4`, `h1..h4`, `header_protection_key`, `random_trailers`, `disable_cookies` **опущены**; заданы `jc`, `jmin`, `jmax`, `i1` (QUIC/DNS CPS без `<c>`) и `peers[0].reserved`.
-3. **Чистый WG (обфускация полностью отключена: `link-nl-direct`, `link-nl-warp`, `nl-awg-in`, `nl-warp`):** все параметры обфускации опущены; опционально `peers[0].reserved` (для `nl-warp`).
+1. **Full AWG 3.1 (server + clients, `ru-awg-in`):** equal `s1..s4 >= 12`, `h1..h4 = "1".."4"`, `header_protection_key`, `random_trailers: true`, `disable_cookies: true`; clients additionally configure `jc`, `jmin`, `jmax`, `i1`, `content_padding_addition`, and randomized timings.
+2. **Plain WG + client-side AWG obfuscation (`ru-warp`):** `s1..s4`, `h1..h4`, `header_protection_key`, `random_trailers`, and `disable_cookies` are **omitted**; configures `jc`, `jmin`, `jmax`, `i1` (QUIC/DNS CPS without `<c>`), and `peers[0].reserved`.
+3. **Plain WG (obfuscation disabled: `link-nl-direct`, `link-nl-warp`, `nl-awg-in`, `nl-warp`):** all obfuscation parameters omitted; optional `peers[0].reserved` (for `nl-warp`).
 
 ---
 
-## 3. Секции `outbounds[]`, `dns` и `route` (`sing-box 1.14.9`)
+## 3. `outbounds[]`, `dns`, and `route` Sections (`sing-box 1.14.9`)
 
 - `outbounds`: `[{"type": "direct", "tag": "direct"}]`.
-- `dns`: типизированные серверы (`{"type": "local", "tag": "dns-local"}`, `{"type": "udp", "tag": "dns-warp", "server": "1.1.1.1", "detour": "ru-warp"}`).
-- `route`: `default_domain_resolver: "dns-local"`, правила с `inbound`, `source_ip_cidr`, `action: "route"` / `action: "reject"` (catch-all `reject` в конце правил каждого inbound для исключения утечки трафика напрямую).
-- Компилятор всегда упорядочивает `endpoints[]` детерминированно (провайдеры `detour` раньше зависимых, затем сортировка по тегу).
+- `dns`: typed servers (`{"type": "local", "tag": "dns-local"}`, `{"type": "udp", "tag": "dns-warp", "server": "1.1.1.1", "detour": "ru-warp"}`).
+- `route`: `default_domain_resolver: "dns-local"`, rules matching `inbound` and `source_ip_cidr` with `action: "route"` / `action: "reject"` (a catch-all `reject` rule at the end of every inbound's ruleset prevents unrouted traffic from leaking direct).
+- The compiler always orders `endpoints[]` deterministically (`detour` providers strictly before dependents, then lexicographically by tag).
 
 ---
 
-## 4. Формат клиентского `.conf` AWG 3.1 (`amneziawg-tools/src/config.c`)
+## 4. Client `.conf` Format for AWG 3.1 (`amneziawg-tools/src/config.c`)
 
-- Все AWG 3.1 параметры пишутся в секции `[Interface]` в **PascalCase**.
-- Булевые `RandomTrailers` и `DisableCookies` сериализуются строго как **`on` / `off`** (парсер `config.c` не принимает `true`/`false`).
-- В `[Peer]`: `PublicKey`, `PresharedKey` (опц.), `Endpoint`, `AllowedIPs`, `PersistentKeepalive`.
+- All AWG 3.1 parameters are emitted in `[Interface]` using **PascalCase**.
+- Booleans `RandomTrailers` and `DisableCookies` serialize strictly as **`on` / `off`** (`config.c` does not accept `true`/`false`).
+- In `[Peer]`: `PublicKey`, `PresharedKey` (optional), `Endpoint`, `AllowedIPs`, `PersistentKeepalive`.
 
 ---
 
-## 5. Эталонные конфиги Acceptance Case (100% `"type": "awg"`, верифицированы `u-sing-box check` и `run`)
+## 5. Reference Acceptance-Case Configs (100% `"type": "awg"`, verified with `u-sing-box check` and `run`)
 
-Оба конфига ниже прошли `u-sing-box check` (версия `1.14.9-u-awg3.1`, теги `with_gvisor,with_awg`, 0 ошибок, 0 предупреждений) и чистый запуск `u-sing-box run` за `0.01s` (оба `link-nl-*` установили `outbound packet connection to 203.0.113.20:51820` через `endpoint/awg[ru-warp]`).
+Both configurations below passed `u-sing-box check` (version `1.14.9-u-awg3.1`, build tags `with_gvisor,with_awg`, 0 errors, 0 warnings) and a clean `u-sing-box run` startup in `0.01s` (both `link-nl-*` links established `outbound packet connection to 203.0.113.20:51820` through `endpoint/awg[ru-warp]`).
 
 ### 5.1. `RU-VPS` (`ru-vps.json`)
 
@@ -390,7 +390,7 @@
 }
 ```
 
-### 5.3. Пример клиентского `.conf` AWG 3.1
+### 5.3. Sample AWG 3.1 Client `.conf`
 
 ```ini
 [Interface]

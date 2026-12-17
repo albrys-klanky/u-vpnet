@@ -1,48 +1,48 @@
-# Отчёт по Фазе 1 — Фундамент и чистое ядро состояния
+# Phase 1 Report — Foundation & Pure State Core
 
-**Статус:** готова к коммиту/пушу и верифицирована (`go vet ./...`, `go test -race -count=1 ./...`, `make build`).
-
----
-
-## 1. Цель фазы
-
-Инициализировать Go-модуль `awgmesh` с минимальными зависимостями, построить чистое ядро без сетевых/SSH-зависимостей (`internal/crypto`, `internal/state`, `internal/validator`, `internal/graph`) с атомарным хранением `network.json`, IPAM, строгим валидатором всех инвариантов графа и AWG 3.1, а также базовыми CLI-командами `init`, `validate`, `graph`.
+**Status:** verified (`go vet ./...`, `go test -race -count=1 ./...`, `make build`).
 
 ---
 
-## 2. Внесённые изменения (файлы Фазы 1)
+## 1. Phase Objective
 
-| Файл | Действие | Назначение |
+Initialize the `u-vpnet` Go module with minimal dependencies, build a pure core with zero network/SSH dependencies (`internal/crypto`, `internal/state`, `internal/validator`, `internal/graph`) featuring atomic `network.json` persistence, IPAM, strict graph and AWG 3.1 invariant validation, and the core CLI commands `init`, `validate`, and `graph`.
+
+---
+
+## 2. Changes (Phase 1 Files)
+
+| File | Action | Purpose |
 |---|---|---|
-| `go.mod`, `go.sum` | созданы | Инициализирован Go-модуль `github.com/albrys-klanky/u-vpnet` с минимальными зависимостями Фазы 1 (`github.com/spf13/cobra`, `golang.org/x/crypto`). |
-| `Makefile` | создан | Цели `build`, `test` (`-race`), `vet`, `fmt`, `build-all` (`CGO_ENABLED=0` под `darwin/arm64`, `darwin/amd64`, `linux/amd64`, `linux/arm64`, `windows/amd64`), `clean`. |
-| `.gitignore` | обновлён | Добавлены `network.json`, `network.json.bak`, `.awgmesh-cache/`, `out/` для исключения случайной утечки секретов в Git. |
-| `cmd/awgmesh/main.go` | создан | Точка входа CLI-утилиты `awgmesh`. |
-| `internal/crypto/crypto.go` | создан | Генерация и деривация X25519 ключей (clamping по RFC 7748), генерация 32-байтных ненулевых ключей (`PreSharedKey`, `HeaderProtectionKey`), `SHA256Hex`, валидация OpenSSH отпечатков `SHA256:<43-char-unpadded-b64>`, декодирование WARP `client_id -> [3]uint8`, `RedactSecret`. |
-| `internal/crypto/crypto_test.go` | создан | Unit-тесты криптопримитивов, отбраковки нулевых/коротких ключей, проверки формата SSH-отпечатков и декодирования `client_id`. |
-| `internal/state/types.go` | создан | Доменная модель `network.json` (`schema_version: 1`, `EngineConfig`, `DefaultsConfig`, `Server`, `SSHConfig`, `Inbound`, `AWGServerConfig`, `AWGClientDefaults`, `Outbound`, `OutboundPeer`, `ReservedBytes`, `WARPMeta`, `Route`, `Client`) и детерминированные хелперы поиска. |
-| `internal/state/ipam.go` | создан | Детерминированный IPAM: `DefaultInboundAddress` (`10.10.0.0/24 -> 10.10.0.1/24`) и `AllocateInboundIP` (выделение следующего свободного `/32` с учётом интерфейса inbound, всех клиентов и входящих `server_link`, исключая network/broadcast адреса). |
-| `internal/state/store.go` | создан | Атомарное чтение и запись `network.json`: обязательный вызов валидатора до записи, `SetEscapeHTML(false)` (CPS-теги `<b ...>` сохраняются без `\u003c`), временный файл в той же директории -> `chmod 0600` -> `fsync` -> бэкап `.bak` (`0600`) -> `os.Rename`. |
-| `internal/state/store_test.go` | создан | Тесты отказа записи при ошибке валидации, прав `0600`, создания `.bak`, сохранности CPS-тегов и `reserved` при round-trip и IPAM-аллокации. |
-| `internal/validator/cps.go` | создан | Строгий парсер CPS-сигнатур `I1..I5` по правилам `u-sing-box` (`transport/awg/endpoint.go:422-442`): допускаются только `<b>`, `<t>`, `<r N>`, `<rc N>`, `<rd N>` (`N` в `1..1000`); теги `<c>`, `<d>`, `<ds>`, `<dz>` жёстко отклоняются. Парсеры диапазонов `H1..H4` (uint32, без нуля) и таймингов (uint16 / `(off)`). |
-| `internal/validator/validator.go` | создан | Полная валидация графа и инвариантов: уникальность ID/тегов/портов/IP/ключей, запрет inline SSH-ключей, проверка соответствия `private_key -> public_key`, правила AWG 3.1 (`S1..S4 >= 12` при `HeaderProtectionKey`, непересечение `H1..H4`), запрет `reserved` при wire-мутации, проверка циклов `detour` и глобальных циклов `server_link`, каскадный MTU по всей цепочке, уникальность WARP `account_id` на каждый VPS. |
-| `internal/validator/validator_test.go` | создан | Тесты валидного Acceptance Case и негативные тесты: `<c>` CPS-тег, `S2 < 12` с HPK, пересечение `H1/H2`, дубль WARP-аккаунта, нарушение каскадного MTU, несовместимость `reserved` с wire-мутацией, цикл `detour`. |
-| `internal/graph/graph.go` | создан | Рендеринг топологии сети в `ascii` и Graphviz `dot`. |
-| `internal/cli/root.go` | создан | Каркас Cobra CLI, глобальные флаги `--state`, `--json`, `--show-secrets` и команды Фазы 1: `init`, `validate`, `graph`. |
-| `internal/cli/root_test.go` | создан | Интеграционный тест команд `init`, `validate` и `graph --format ascii|dot`. |
+| `go.mod`, `go.sum` | created | Initialized Go module `github.com/albrys-klanky/u-vpnet` with minimal Phase 1 dependencies (`github.com/spf13/cobra`, `golang.org/x/crypto`). |
+| `Makefile` | created | Targets: `build`, `test` (`-race`), `vet`, `fmt`, `build-all` (`CGO_ENABLED=0` for `darwin/arm64`, `darwin/amd64`, `linux/amd64`, `linux/arm64`, `windows/amd64`), `clean`. |
+| `.gitignore` | updated | Added `network.json`, `network.json.bak`, `.u-vpnet-cache/`, `out/` to prevent accidental secret leaks in Git. |
+| `cmd/u-vpnet/main.go` | created | CLI entrypoint for `u-vpnet`. |
+| `internal/crypto/crypto.go` | created | X25519 key generation and derivation (RFC 7748 clamping), non-zero 32-byte key generation (`PreSharedKey`, `HeaderProtectionKey`), `SHA256Hex`, OpenSSH fingerprint validation (`SHA256:<43-char-unpadded-b64>`), WARP `client_id -> [3]uint8` decoding, `RedactSecret`. |
+| `internal/crypto/crypto_test.go` | created | Unit tests for crypto primitives, rejection of zero/short keys, SSH fingerprint format checks, and `client_id` decoding. |
+| `internal/state/types.go` | created | `network.json` domain model (`schema_version: 1`, `EngineConfig`, `DefaultsConfig`, `Server`, `SSHConfig`, `Inbound`, `AWGServerConfig`, `AWGClientDefaults`, `Outbound`, `OutboundPeer`, `ReservedBytes`, `WARPMeta`, `Route`, `Client`) and deterministic lookup helpers. |
+| `internal/state/ipam.go` | created | Deterministic IPAM: `DefaultInboundAddress` (`10.10.0.0/24 -> 10.10.0.1/24`) and `AllocateInboundIP` (allocates next free `/32` considering inbound interface, all clients, and incoming `server_link` peers, excluding network/broadcast addresses). |
+| `internal/state/store.go` | created | Atomic `network.json` load/save: mandatory validation before write, `SetEscapeHTML(false)` (preserves CPS tags `<b ...>` without `\u003c`), temp file in the same directory -> `chmod 0600` -> `fsync` -> `.bak` backup (`0600`) -> `os.Rename`. |
+| `internal/state/store_test.go` | created | Tests refusing saves on validation errors, `0600` permissions, `.bak` creation, CPS tag and `reserved` round-trip fidelity, and IPAM allocation. |
+| `internal/validator/cps.go` | created | Strict CPS signature parser for `I1..I5` matching `u-sing-box` (`transport/awg/endpoint.go:422-442`): allows only `<b>`, `<t>`, `<r N>`, `<rc N>`, `<rd N>` (`N` in `1..1000`); strictly rejects `<c>`, `<d>`, `<ds>`, `<dz>`. Parsers for `H1..H4` ranges (non-zero `uint32`) and timings (`uint16` / `(off)`). |
+| `internal/validator/validator.go` | created | Full graph and invariant validation: uniqueness of IDs/tags/ports/IPs/keys, prohibition of inline SSH keys, `private_key -> public_key` consistency, AWG 3.1 rules (`S1..S4 >= 12` with `HeaderProtectionKey`, non-overlapping `H1..H4`), prohibition of `reserved` with wire-mutating fields, `detour` and global `server_link` cycle detection, cascade MTU across the full path, and unique WARP `account_id` per VPS. |
+| `internal/validator/validator_test.go` | created | Valid Acceptance Case test plus negative tests: `<c>` CPS tag, `S2 < 12` with HPK, `H1/H2` overlap, duplicate WARP account, cascade MTU violation, `reserved` conflict with wire mutation, and `detour` cycle. |
+| `internal/graph/graph.go` | created | Network topology rendering in `ascii` and Graphviz `dot` (`digraph u_vpnet`). |
+| `internal/cli/root.go` | created | Cobra CLI skeleton, global flags `--state`, `--json`, `--show-secrets`, and Phase 1 commands: `init`, `validate`, `graph`. |
+| `internal/cli/root_test.go` | created | Integration test for `init`, `validate`, and `graph --format ascii|dot`. |
 
 ---
 
-## 3. Ключевые детали реализации
+## 3. Key Implementation Details
 
-- **Сериализация `reserved`:** стандартный `encoding/json` кодирует Go `[]uint8` как Base64-строку; добавлен тип `state.ReservedBytes` с кастомным `MarshalJSON`/`UnmarshalJSON`, гарантирующий сериализацию в JSON-массив `[225, 243, 217]`.
-- **Отключение HTML-экранирования JSON:** `json.Encoder.SetEscapeHTML(false)` в `state.Save` сохраняет CPS-теги `<b 0x...>` без искажения в `\u003c`.
-- **Чистота границ слоёв:** пакеты `internal/crypto`, `internal/state`, `internal/validator`, `internal/graph` не имеют сетевых/HTTP/SSH зависимостей.
+- **`reserved` Serialization:** standard `encoding/json` encodes Go `[]uint8` as Base64; `state.ReservedBytes` implements custom `MarshalJSON`/`UnmarshalJSON` to serialize as a JSON array `[225, 243, 217]`.
+- **Disable JSON HTML Escaping:** `json.Encoder.SetEscapeHTML(false)` in `state.Save` keeps CPS tags `<b 0x...>` intact rather than escaping `<` to `\u003c`.
+- **Pure-Core Layer Boundaries:** `internal/crypto`, `internal/state`, `internal/validator`, and `internal/graph` have zero network, HTTP, or SSH dependencies.
 
 ---
 
-## 4. Результаты проверки
+## 4. Verification Results
 
-- `go vet ./...` — 0 ошибок.
-- `go test -race -count=1 ./...` — `PASS` по всем пакетам (`internal/cli`, `internal/crypto`, `internal/state`, `internal/validator`).
-- `make build` — бинарник `./cmd/awgmesh` собирается чисто (`CGO_ENABLED=0`).
+- `go vet ./...` — 0 issues.
+- `go test -race -count=1 ./...` — `PASS` across all packages (`internal/cli`, `internal/crypto`, `internal/state`, `internal/validator`).
+- `make build` — `./cmd/u-vpnet` builds cleanly (`CGO_ENABLED=0`).

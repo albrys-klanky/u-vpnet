@@ -40,8 +40,6 @@ type USingBoxProvider struct {
 	HTTPClient *http.Client
 }
 
-var _ BinaryProvider = (*USingBoxProvider)(nil)
-
 func NewUSingBoxProvider() *USingBoxProvider {
 	return &USingBoxProvider{
 		HTTPClient: &http.Client{Timeout: 2 * time.Minute},
@@ -197,7 +195,7 @@ func (p *USingBoxProvider) resolveFromGitHubRelease(ctx context.Context, target 
 		return Artifact{}, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "awgmesh")
+	req.Header.Set("User-Agent", "u-vpnet")
 
 	client := p.HTTPClient
 	if client == nil {
@@ -283,7 +281,7 @@ func downloadBytes(ctx context.Context, client *http.Client, rawURL string) ([]b
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "awgmesh")
+	req.Header.Set("User-Agent", "u-vpnet")
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -349,7 +347,7 @@ func buildUSingBoxLocally(ctx context.Context, target Platform, owner, repo, ref
 		return Artifact{}, errors.New("git not found in PATH for local cross-compilation")
 	}
 
-	workDir, err := os.MkdirTemp("", "awgmesh-usingbox-build-*")
+	workDir, err := os.MkdirTemp("", "u-vpnet-usingbox-build-*")
 	if err != nil {
 		return Artifact{}, err
 	}

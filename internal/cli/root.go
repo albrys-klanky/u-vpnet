@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/albrys-klanky/u-vpnet/internal/binary"
-	"github.com/albrys-klanky/u-vpnet/internal/compiler"
 	"github.com/albrys-klanky/u-vpnet/internal/compiler/usingbox"
 	"github.com/albrys-klanky/u-vpnet/internal/graph"
 	"github.com/albrys-klanky/u-vpnet/internal/ops"
@@ -29,8 +28,8 @@ type App struct {
 	Version string
 	Commit  string
 
-	Registry       *compiler.Registry
-	BinaryProvider binary.BinaryProvider
+	Compiler         *usingbox.Compiler
+	USingBoxProvider *binary.USingBoxProvider
 
 	// Optional hooks for tests to override SSH dialing, reboot timings, or remote proxy paths.
 	DialServerFunc          func(ctx context.Context, net *state.Network, srv *state.Server) (sshclient.Runner, error)
@@ -44,14 +43,21 @@ type App struct {
 
 func NewApp(version, commit string) *App {
 	return &App{
-		StatePath:      "network.json",
-		Version:        version,
-		Commit:         commit,
-		Registry:       compiler.NewRegistry(usingbox.New()),
-		BinaryProvider: binary.NewUSingBoxProvider(),
-		Out:            os.Stdout,
-		Err:            os.Stderr,
+		StatePath:        "network.json",
+		Version:          version,
+		Commit:           commit,
+		Compiler:         usingbox.New(),
+		USingBoxProvider: binary.NewUSingBoxProvider(),
+		Out:              os.Stdout,
+		Err:              os.Stderr,
 	}
+}
+
+func (a *App) compiler() *usingbox.Compiler {
+	if a.Compiler == nil {
+		a.Compiler = usingbox.New()
+	}
+	return a.Compiler
 }
 
 func (a *App) dialServer(ctx context.Context, net *state.Network, srv *state.Server) (sshclient.Runner, error) {
@@ -65,8 +71,8 @@ func (a *App) dialServer(ctx context.Context, net *state.Network, srv *state.Ser
 
 func (a *App) NewRootCmd() *cobra.Command {
 	root := &cobra.Command{
-		Use:           "awgmesh",
-		Short:         "Declarative CLI for managing AmneziaWG 3.1 VPN server networks over u-sing-box",
+		Use:           "u-vpnet",
+		Short:         "Declarative CLI for managing VPN server networks over u-sing-box",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Version:       fmt.Sprintf("%s (%s)", a.Version, a.Commit),
@@ -112,7 +118,7 @@ func (a *App) writeJSON(v any) error {
 }
 
 func (a *App) newInitCmd() *cobra.Command {
-	var name, engine string
+	var name string
 	var force bool
 	cmd := &cobra.Command{
 		Use:   "init",
@@ -123,7 +129,7 @@ func (a *App) newInitCmd() *cobra.Command {
 					return fmt.Errorf("state file %q already exists (use --force to overwrite)", a.StatePath)
 				}
 			}
-			net := state.NewNetwork(name, engine)
+			net := state.NewNetwork(name, state.EngineTypeUSingBox)
 			if err := a.saveState(net); err != nil {
 				return err
 			}
@@ -140,7 +146,6 @@ func (a *App) newInitCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&name, "name", "main-vpn", "Logical network name")
-	cmd.Flags().StringVar(&engine, "engine", state.EngineTypeUSingBox, "Proxy engine adapter")
 	cmd.Flags().BoolVar(&force, "force", false, "Overwrite existing state file")
 	return cmd
 }
