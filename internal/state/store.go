@@ -76,7 +76,7 @@ func atomicWriteFile0600(path string, data []byte, createBackup bool) error {
 }
 
 func writeTempAndRename0600(dir, targetPath string, data []byte) error {
-	tmp, err := os.CreateTemp(dir, ".awgmesh-state-*.tmp")
+	tmp, err := os.CreateTemp(dir, ".u-vpnet-state-*.tmp")
 	if err != nil {
 		return fmt.Errorf("create temp file: %w", err)
 	}
