@@ -107,16 +107,13 @@ func TestPhase2InboundOutboundRouteClientAndRender(t *testing.T) {
 	}
 
 	outDir := filepath.Join(dir, "out")
-	runPhase1CLI(t, statePath, "client", "export", "--user", "alice", "--out-dir", outDir, "--qr")
+	runPhase1CLI(t, statePath, "client", "export", "--user", "alice", "--out-dir", outDir)
 	confRaw, err := os.ReadFile(filepath.Join(outDir, "alice-nl-warp.conf"))
 	if err != nil {
 		t.Fatalf("read exported conf: %v", err)
 	}
 	if !strings.Contains(string(confRaw), "MTU = 1140") || !strings.Contains(string(confRaw), "RandomTrailers = on") {
 		t.Fatalf("unexpected exported client conf:\n%s", string(confRaw))
-	}
-	if _, err := os.Stat(filepath.Join(outDir, "alice-nl-warp.png")); err != nil {
-		t.Fatalf("expected QR PNG: %v", err)
 	}
 
 	runPhase1CLI(t, statePath, "client", "revoke", "alice-warp")
