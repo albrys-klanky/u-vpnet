@@ -104,7 +104,8 @@ u-vpnet proxy deploy nl-vps --sysctl
 
 u-vpnet proxy diff --all
 u-vpnet proxy sync --all
-u-vpnet doctor
+u-vpnet doctor         # offline state & compiler check (zero network calls)
+u-vpnet doctor --all   # explicit live SSH check across all servers
 ```
 
 ### 7. Encrypt `network.json` at Rest and Revoke a Client

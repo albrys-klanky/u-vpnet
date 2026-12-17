@@ -60,12 +60,33 @@ func (p *USingBoxProvider) Resolve(ctx context.Context, target Platform, opts Re
 		return resolveLocalBinary(opts.LocalBinary)
 	}
 
-	cacheDir := opts.CacheDir
+	cacheDir := strings.TrimSpace(opts.CacheDir)
+	ephemeralDir := ""
 	if cacheDir == "" {
-		cacheDir = DefaultCacheDir()
+		tmpDir, err := os.MkdirTemp("", "u-vpnet-bin-*")
+		if err != nil {
+			return Artifact{}, fmt.Errorf("create ephemeral binary staging dir: %w", err)
+		}
+		ephemeralDir = tmpDir
+		cacheDir = tmpDir
+	} else {
+		if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+			return Artifact{}, fmt.Errorf("create binary cache dir %q: %w", cacheDir, err)
+		}
 	}
-	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
-		return Artifact{}, fmt.Errorf("create binary cache dir %q: %w", cacheDir, err)
+	cleanupEphemeral := true
+	defer func() {
+		if cleanupEphemeral && ephemeralDir != "" {
+			_ = os.RemoveAll(ephemeralDir)
+		}
+	}()
+	attachCleanup := func(art Artifact) Artifact {
+		if ephemeralDir != "" {
+			dir := ephemeralDir
+			art.Cleanup = func() { _ = os.RemoveAll(dir) }
+			cleanupEphemeral = false
+		}
+		return art
 	}
 
 	commit := opts.Commit
@@ -85,7 +106,7 @@ func (p *USingBoxProvider) Resolve(ctx context.Context, target Platform, opts Re
 		repo = DefaultRepoName
 	}
 
-	// Check cache first when release tag is not explicitly forcing a new release.
+	// Check cache first when a persistent CacheDir is configured.
 	cacheKey := commit
 	if len(cacheKey) > 12 {
 		cacheKey = cacheKey[:12]
@@ -94,26 +115,28 @@ func (p *USingBoxProvider) Resolve(ctx context.Context, target Platform, opts Re
 		cacheKey = sanitizeCacheKey(opts.ReleaseTag)
 	}
 	cachedPath := filepath.Join(cacheDir, fmt.Sprintf("u-sing-box-%s-%s-%s", cacheKey, target.OS, target.Arch))
-	if art, ok := checkCachedBinary(cachedPath, cacheKey); ok {
-		return art, nil
+	if ephemeralDir == "" {
+		if art, ok := checkCachedBinary(cachedPath, cacheKey); ok {
+			return art, nil
+		}
 	}
 
 	// Mode 2: GitHub Releases download with strict SHA256SUMS check.
 	relArt, relErr := p.resolveFromGitHubRelease(ctx, target, owner, repo, opts.ReleaseTag, opts.APIBaseURL, cacheDir)
 	if relErr == nil {
-		return relArt, nil
+		return attachCleanup(relArt), nil
 	}
 
-	// Mode 3: Local Go cross-compilation fallback (pinned commit, cached).
+	// Mode 3: Local Go cross-compilation fallback (opt-in only via --allow-build).
 	if opts.AllowBuild {
 		builtArt, buildErr := buildUSingBoxLocally(ctx, target, owner, repo, ref, commit, cachedPath)
 		if buildErr == nil {
-			return builtArt, nil
+			return attachCleanup(builtArt), nil
 		}
 		return Artifact{}, fmt.Errorf("resolve u-sing-box failed (release: %v; local cross-build: %w)", relErr, buildErr)
 	}
 
-	return Artifact{}, fmt.Errorf("resolve u-sing-box from GitHub Releases failed: %w (pass --binary <path> or enable local cross-build)", relErr)
+	return Artifact{}, fmt.Errorf("resolve u-sing-box from GitHub Releases failed: %w (pass --binary <path> or --allow-build)", relErr)
 }
 
 func resolveLocalBinary(binPath string) (Artifact, error) {

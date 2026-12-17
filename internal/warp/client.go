@@ -209,7 +209,7 @@ func (c *Client) Register(ctx context.Context) (*Account, error) {
 		return nil, fmt.Errorf("read WARP registration response: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("WARP registration failed: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(bodyBytes)))
+		return nil, fmt.Errorf("WARP registration failed: HTTP %d (%s)", resp.StatusCode, safeWARPErrorSummary(bodyBytes))
 	}
 
 	var reg regResponse
@@ -238,7 +238,7 @@ func (c *Client) Register(ctx context.Context) (*Account, error) {
 		return nil, fmt.Errorf("read WARP enable (PATCH) response: %w", err)
 	}
 	if patchResp.StatusCode < 200 || patchResp.StatusCode >= 300 {
-		return nil, fmt.Errorf("WARP enable (PATCH) failed: HTTP %d: %s", patchResp.StatusCode, strings.TrimSpace(string(patchBody)))
+		return nil, fmt.Errorf("WARP enable (PATCH) failed: HTTP %d (%s)", patchResp.StatusCode, safeWARPErrorSummary(patchBody, reg.Token, reg.ID))
 	}
 	var patchStatus struct {
 		WarpEnabled bool `json:"warp_enabled"`
@@ -493,4 +493,40 @@ func normalizeAddr(addr, suffix string) string {
 		return addr
 	}
 	return addr + suffix
+}
+
+// safeWARPErrorSummary extracts a short, sanitized diagnostic string from a failed WARP API HTTP body,
+// redacting any known secrets (token/account_id) and bounding length.
+func safeWARPErrorSummary(body []byte, secrets ...string) string {
+	var parsed struct {
+		Errors []struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"errors"`
+		Message string `json:"message"`
+	}
+	msg := ""
+	if err := json.Unmarshal(body, &parsed); err == nil {
+		if len(parsed.Errors) > 0 && strings.TrimSpace(parsed.Errors[0].Message) != "" {
+			msg = fmt.Sprintf("code=%d %s", parsed.Errors[0].Code, strings.TrimSpace(parsed.Errors[0].Message))
+		} else if strings.TrimSpace(parsed.Message) != "" {
+			msg = strings.TrimSpace(parsed.Message)
+		}
+	}
+	if msg == "" {
+		msg = strings.TrimSpace(string(body))
+	}
+	for _, s := range secrets {
+		if s != "" {
+			msg = strings.ReplaceAll(msg, s, "<redacted>")
+		}
+	}
+	msg = strings.Join(strings.Fields(msg), " ")
+	if len(msg) > 160 {
+		msg = msg[:160] + "..."
+	}
+	if msg == "" {
+		return "empty response body"
+	}
+	return msg
 }

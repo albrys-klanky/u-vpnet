@@ -174,6 +174,7 @@ func DeployProxy(ctx context.Context, netState *state.Network, serverID string, 
 	// 1. Upload u-sing-box binary to staging path and atomically install to /usr/local/bin/u-sing-box (0755).
 	stagedBin := path.Join(paths.StagingDir, fmt.Sprintf("u-sing-box.bin.%d", time.Now().UnixNano()))
 	if err := r.UploadFile(ctx, opts.Artifact.Path, stagedBin, 0o755); err != nil {
+		cleanupRemote(stagedBin)
 		return nil, fmt.Errorf("upload u-sing-box binary: %w", err)
 	}
 
@@ -201,6 +202,7 @@ rm -f %s`,
 	// 2. Upload & install hardened systemd unit.
 	stagedUnit := path.Join(paths.StagingDir, fmt.Sprintf("u-sing-box.service.%d", time.Now().UnixNano()))
 	if err := r.UploadBytes(ctx, stagedUnit, []byte(RenderSystemdUnit(paths)), 0o644); err != nil {
+		cleanupRemote(stagedUnit)
 		return nil, fmt.Errorf("upload systemd unit: %w", err)
 	}
 	unitScript := fmt.Sprintf(`set -e
@@ -251,6 +253,7 @@ systemctl enable %s`,
 	if opts.ApplySysctl {
 		stagedSysctl := path.Join(paths.StagingDir, fmt.Sprintf("u-vpnet-sysctl.%d", time.Now().UnixNano()))
 		if err := r.UploadBytes(ctx, stagedSysctl, []byte(RenderSysctlUDP()), 0o644); err != nil {
+			cleanupRemote(stagedSysctl)
 			return nil, fmt.Errorf("upload sysctl config: %w", err)
 		}
 		sysctlCmd := fmt.Sprintf(`set -e
@@ -375,6 +378,9 @@ func SyncProxy(ctx context.Context, netState *state.Network, serverID string, co
 	ts := time.Now().UnixNano()
 	tmpRemote := path.Join(paths.StagingDir, fmt.Sprintf("u-sing-box-config-%d.json", ts))
 	if err := r.UploadBytes(ctx, tmpRemote, localRaw, 0o600); err != nil {
+		cctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_, _ = r.RunSudo(cctx, "rm -f "+sshclient.ShellQuote(tmpRemote))
+		cancel()
 		return nil, fmt.Errorf("upload candidate config to %s: %w", serverID, err)
 	}
 
@@ -395,10 +401,11 @@ func SyncProxy(ctx context.Context, netState *state.Network, serverID string, co
 	}
 
 	// Step 3 & 4: Stage candidate inside paths.ConfigDir (same filesystem as ConfigPath for atomic rename),
-	// backup existing config (0600), and atomically mv staged candidate into place.
+	// backup existing config (0600 under umask 077), and atomically mv staged candidate into place.
 	bakPath := paths.ConfigPath + ".bak"
 	stagedTarget := path.Join(paths.ConfigDir, fmt.Sprintf(".config.json.new.%d", ts))
 	swapScript := fmt.Sprintf(`set -e
+umask 077
 mkdir -p %s
 if [ -f %s ]; then
   cp -p %s %s
@@ -498,6 +505,13 @@ fi`,
 			stateStr = strings.TrimSpace(hcRes.Stdout)
 		}
 		return rollback(fmt.Errorf("healthcheck failed: service state=%q err=%v", stateStr, err))
+	}
+
+	// Healthcheck passed: remove the temporary rollback backup so no extra copy of private keys remains on the server.
+	if remoteExists {
+		cctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_, _ = r.RunSudo(cctx, "rm -f "+sshclient.ShellQuote(bakPath))
+		cancel()
 	}
 
 	return &SyncResult{

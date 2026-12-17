@@ -93,6 +93,9 @@ func (a *App) newProxyCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if art.Cleanup != nil {
+				defer art.Cleanup()
+			}
 
 			r, err := a.dialServer(ctx, netState, srv)
 			if err != nil {
@@ -123,7 +126,7 @@ func (a *App) newProxyCmd() *cobra.Command {
 	deployCmd.Flags().StringVar(&releaseTag, "release", "", "GitHub release tag to download (defaults to latest)")
 	deployCmd.Flags().BoolVar(&skipUFW, "skip-ufw", false, "Do not add inbound UDP ports to ufw")
 	deployCmd.Flags().BoolVar(&applySysctl, "sysctl", false, "Apply /etc/sysctl.d/99-u-vpnet-udp.conf UDP buffer tuning")
-	deployCmd.Flags().BoolVar(&allowBuild, "allow-build", true, "Allow local Go cross-compilation fallback if no GitHub Release exists")
+	deployCmd.Flags().BoolVar(&allowBuild, "allow-build", false, "Opt in to local Go cross-compilation fallback if no GitHub Release exists")
 
 	// proxy diff
 	var diffAll bool

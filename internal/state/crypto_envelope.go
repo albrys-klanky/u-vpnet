@@ -264,6 +264,7 @@ func DecryptFile(path, passphrase string) error {
 	if err != nil {
 		return err
 	}
+	defer zeroBytes(pt)
 	if _, err := parseNetworkBytes(pt); err != nil {
 		return fmt.Errorf("decrypted payload is not valid network.json: %w", err)
 	}

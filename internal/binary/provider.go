@@ -21,19 +21,21 @@ type Artifact struct {
 	SHA256  string `json:"sha256"`
 	Version string `json:"version"`
 	Source  string `json:"source"` // "local-binary", "cache", "github-release", "local-build"
+	// Cleanup removes ephemeral staging files when Resolve did not use a persistent CacheDir.
+	Cleanup func() `json:"-"`
 }
 
 // ResolveOptions controls how USingBoxProvider locates or builds the u-sing-box binary.
 type ResolveOptions struct {
 	LocalBinary string // Explicit prebuilt binary path (--binary)
-	CacheDir    string // Local cache directory (defaults to ~/.cache/u-vpnet/bin)
+	CacheDir    string // Optional persistent cache directory; when empty, uses an ephemeral temp dir cleaned up via Artifact.Cleanup
 	Commit      string // Pinned git commit for local build / cache key
 	Ref         string // Git ref (branch/tag) for local build
 	ReleaseTag  string // Explicit GitHub release tag (or "latest")
 	RepoOwner   string // Defaults to "albrys-klanky"
 	RepoName    string // Defaults to "u-sing-box"
 	APIBaseURL  string // Overridable GitHub API base URL for testing
-	AllowBuild  bool   // Fallback to local Go cross-compilation if release unavailable
+	AllowBuild  bool   // Opt-in local Go cross-compilation fallback if release unavailable
 }
 
 // DefaultCacheDir returns ~/.cache/u-vpnet/bin (or os.TempDir fallback).

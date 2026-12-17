@@ -152,7 +152,10 @@ func (a *App) newClientCmd() *cobra.Command {
 					return err
 				}
 				if outDir != "" {
-					confPath := filepath.Join(outDir, cl.ID+".conf")
+					confPath, err := safeClientConfPath(outDir, cl.ID)
+					if err != nil {
+						return err
+					}
 					if err := awg.WriteSecretFile0600(confPath, []byte(conf)); err != nil {
 						return fmt.Errorf("write %q: %w", confPath, err)
 					}
@@ -242,7 +245,10 @@ func (a *App) newClientCmd() *cobra.Command {
 					if err != nil {
 						return err
 					}
-					confPath := filepath.Join(bundleOutDir, cl.ID+".conf")
+					confPath, err := safeClientConfPath(bundleOutDir, cl.ID)
+					if err != nil {
+						return err
+					}
 					if err := awg.WriteSecretFile0600(confPath, []byte(conf)); err != nil {
 						return err
 					}
@@ -376,4 +382,11 @@ func inferClientMTU(net *state.Network, serverID, inboundID, profile string) int
 		mtu = inb.MTU
 	}
 	return mtu
+}
+
+func safeClientConfPath(outDir, clientID string) (string, error) {
+	if clientID == "" || strings.Contains(clientID, "..") || filepath.Base(clientID) != clientID || strings.ContainsAny(clientID, `/\`) {
+		return "", fmt.Errorf("refusing unsafe client export filename for id %q", clientID)
+	}
+	return filepath.Join(outDir, clientID+".conf"), nil
 }
