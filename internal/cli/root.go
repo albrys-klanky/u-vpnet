@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/albrys-klanky/u-vpnet/internal/compiler/usingbox"
 	"github.com/albrys-klanky/u-vpnet/internal/graph"
 	"github.com/albrys-klanky/u-vpnet/internal/state"
 	"github.com/albrys-klanky/u-vpnet/internal/validator"
@@ -22,6 +23,8 @@ type App struct {
 	Version string
 	Commit  string
 
+	Compiler *usingbox.Compiler
+
 	Out io.Writer
 	Err io.Writer
 }
@@ -31,9 +34,17 @@ func NewApp(version, commit string) *App {
 		StatePath: "network.json",
 		Version:   version,
 		Commit:    commit,
+		Compiler:  usingbox.New(),
 		Out:       os.Stdout,
 		Err:       os.Stderr,
 	}
+}
+
+func (a *App) compiler() *usingbox.Compiler {
+	if a.Compiler == nil {
+		a.Compiler = usingbox.New()
+	}
+	return a.Compiler
 }
 
 func (a *App) NewRootCmd() *cobra.Command {
@@ -56,6 +67,11 @@ func (a *App) NewRootCmd() *cobra.Command {
 		a.newInitCmd(),
 		a.newValidateCmd(),
 		a.newGraphCmd(),
+		a.newInboundCmd(),
+		a.newOutboundCmd(),
+		a.newRouteCmd(),
+		a.newClientCmd(),
+		a.newProxyCmd(),
 	)
 
 	return root
