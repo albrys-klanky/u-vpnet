@@ -7,7 +7,6 @@ on:
   pull_request:
     branches:
       - main
-      - 'phase-*'
   schedule:
     - cron: '23 4 * * 1'
   workflow_dispatch: {}
