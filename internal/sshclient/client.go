@@ -345,9 +345,9 @@ func parsePrivateKey(keyBytes []byte) (ssh.Signer, error) {
 	}
 	var passMissing *ssh.PassphraseMissingError
 	if errors.As(err, &passMissing) {
-		pass := os.Getenv("AWGMESH_SSH_KEY_PASSPHRASE")
+		pass := os.Getenv("UVPNET_SSH_KEY_PASSPHRASE")
 		if pass == "" {
-			return nil, errors.New("SSH private key is encrypted; load it into ssh-agent or set AWGMESH_SSH_KEY_PASSPHRASE")
+			return nil, errors.New("SSH private key is encrypted; load it into ssh-agent or set UVPNET_SSH_KEY_PASSPHRASE")
 		}
 		return ssh.ParsePrivateKeyWithPassphrase(keyBytes, []byte(pass))
 	}

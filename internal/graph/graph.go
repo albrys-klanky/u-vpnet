@@ -78,7 +78,7 @@ func RenderASCII(net *state.Network) string {
 // RenderDOT renders the network topology as a Graphviz DOT directed graph.
 func RenderDOT(net *state.Network) string {
 	var sb strings.Builder
-	sb.WriteString("digraph awgmesh {\n")
+	sb.WriteString("digraph u_vpnet {\n")
 	sb.WriteString("  rankdir=LR;\n")
 	sb.WriteString("  node [shape=box, fontname=\"Helvetica\"];\n")
 
