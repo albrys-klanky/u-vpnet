@@ -16,7 +16,7 @@
 
 ### 1.2. High-Level CLI Workflows (`internal/cli/network.go`, `internal/cli/client.go`, `internal/cli/phase5_test.go`)
 - `u-vpnet outbound generate-warp <server-id> <outbound-id> [--obfuscate] [--endpoint <ip:port>] [--proxy <url>] [--via-server <id>] [--probe] [--detour <id>] [--mtu <n>] [--ipv6]`
-- `u-vpnet client add-bundle <user> --server <id> --inbound <id> --profiles warp,nl-direct,nl-warp [--psk] [--export-dir <dir>] [--qr]` — atomically creates a multi-profile bundle with automatic cascade MTU computation (`1220` for single-hop, `1140` for multi-hop) and optional immediate export of `.conf` (`0600`) and PNG QR codes (`0600`).
+- `u-vpnet client add-bundle <user> --server <id> --inbound <id> --profiles warp,nl-direct,nl-warp [--psk] [--export-dir <dir>]` — atomically creates a multi-profile bundle with automatic cascade MTU computation (`1220` for single-hop, `1140` for multi-hop) and optional immediate export of `.conf` (`0600`) files.
 
 ## 2. Quality Verification
 

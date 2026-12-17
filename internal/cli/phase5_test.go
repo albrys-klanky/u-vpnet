@@ -131,12 +131,12 @@ func TestPhase5WARPAndClientBundleCLI(t *testing.T) {
 		t.Fatalf("route nl-warp: %v", err)
 	}
 
-	// client add-bundle with automatic cascade MTU + immediate export & QR PNGs
+	// client add-bundle with automatic cascade MTU + immediate .conf export
 	bundleDir := filepath.Join(tmp, "alice-bundle")
 	out, err = runCLI("client", "add-bundle", "alice",
 		"--server", "ru-vps", "--inbound", "ru-awg-in",
 		"--profiles", "warp,nl-direct,nl-warp",
-		"--export-dir", bundleDir, "--qr",
+		"--export-dir", bundleDir,
 	)
 	if err != nil {
 		t.Fatalf("client add-bundle: %v\n%s", err, out)
@@ -144,7 +144,7 @@ func TestPhase5WARPAndClientBundleCLI(t *testing.T) {
 	if !strings.Contains(out, "alice-warp") || !strings.Contains(out, "mtu=1220") || !strings.Contains(out, "mtu=1140") {
 		t.Fatalf("expected cascade MTUs in bundle output:\n%s", out)
 	}
-	for _, name := range []string{"alice-warp.conf", "alice-warp.png", "alice-nl-direct.conf", "alice-nl-direct.png", "alice-nl-warp.conf", "alice-nl-warp.png"} {
+	for _, name := range []string{"alice-warp.conf", "alice-nl-direct.conf", "alice-nl-warp.conf"} {
 		info, err := os.Stat(filepath.Join(bundleDir, name))
 		if err != nil || info.Size() == 0 {
 			t.Fatalf("expected exported bundle file %s: err=%v", name, err)
@@ -169,16 +169,12 @@ func TestPhase5WARPAndClientBundleCLI(t *testing.T) {
 		t.Fatalf("generate-warp called WARP API %d times despite pre-flight validation errors", seq.Load()-callsBefore)
 	}
 
-	// client add-bundle rejects duplicate/empty profiles and renders terminal QR when --qr is set without --export-dir.
+	// client add-bundle rejects duplicate/empty profiles.
 	if _, err := runCLI("client", "add-bundle", "bob", "--server", "ru-vps", "--inbound", "ru-awg-in", "--profiles", "warp,warp"); err == nil {
 		t.Fatal("expected duplicate profile rejection in client add-bundle")
 	}
 	if _, err := runCLI("client", "add-bundle", "bob", "--server", "ru-vps", "--inbound", "ru-awg-in", "--profiles", "warp, ,nl-warp"); err == nil {
 		t.Fatal("expected empty profile rejection in client add-bundle")
-	}
-	qrOut, err := runCLI("client", "add-bundle", "bob", "--server", "ru-vps", "--inbound", "ru-awg-in", "--profiles", "warp", "--qr")
-	if err != nil || !strings.Contains(qrOut, "### bob-warp ###") {
-		t.Fatalf("expected terminal QR output without --export-dir, err=%v out=%s", err, qrOut)
 	}
 
 	// Validate full network

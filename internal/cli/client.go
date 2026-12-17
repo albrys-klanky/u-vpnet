@@ -139,11 +139,13 @@ func (a *App) newClientCmd() *cobra.Command {
 			if len(targets) == 0 {
 				return fmt.Errorf("no active clients matched export selector")
 			}
+
 			if outDir != "" {
 				if err := os.MkdirAll(outDir, 0o700); err != nil {
 					return fmt.Errorf("create output directory %q: %w", outDir, err)
 				}
 			}
+
 			for _, cl := range targets {
 				conf, err := awg.RenderClientConf(net, cl.ID)
 				if err != nil {
@@ -191,7 +193,7 @@ func (a *App) newClientCmd() *cobra.Command {
 	// client add-bundle
 	var bundleServer, bundleInbound, bundleOutDir string
 	var bundleProfiles []string
-	var bundlePSK, bundleQR bool
+	var bundlePSK bool
 	addBundleCmd := &cobra.Command{
 		Use:   "add-bundle <user>",
 		Short: "Create multiple routing profiles for a user atomically (e.g. --profiles warp,nl-direct,nl-warp)",
@@ -244,12 +246,6 @@ func (a *App) newClientCmd() *cobra.Command {
 					if err := awg.WriteSecretFile0600(confPath, []byte(conf)); err != nil {
 						return err
 					}
-					if bundleQR {
-						pngPath := filepath.Join(bundleOutDir, cl.ID+".png")
-						if err := awg.WriteQRPNG(conf, pngPath, 512); err != nil {
-							return err
-						}
-					}
 				}
 			}
 
@@ -271,19 +267,7 @@ func (a *App) newClientCmd() *cobra.Command {
 				fmt.Fprintf(a.Out, "  - %-20s ip=%-14s mtu=%d\n", cl.ID, cl.Address, cl.MTU)
 			}
 			if bundleOutDir != "" {
-				fmt.Fprintf(a.Out, "Exported bundle files (0600) to %s (qr=%v)\n", bundleOutDir, bundleQR)
-			} else if bundleQR {
-				for _, cl := range created {
-					conf, err := awg.RenderClientConf(netState, cl.ID)
-					if err != nil {
-						return err
-					}
-					qr, err := awg.RenderQRTerminal(conf)
-					if err != nil {
-						return err
-					}
-					fmt.Fprintf(a.Out, "\n### %s ###\n%s\n", cl.ID, qr)
-				}
+				fmt.Fprintf(a.Out, "Exported bundle files (0600) to %s\n", bundleOutDir)
 			}
 			return nil
 		},
@@ -292,8 +276,7 @@ func (a *App) newClientCmd() *cobra.Command {
 	addBundleCmd.Flags().StringVar(&bundleInbound, "inbound", "", "Entry inbound ID (required)")
 	addBundleCmd.Flags().StringSliceVar(&bundleProfiles, "profiles", []string{"warp", "nl-direct", "nl-warp"}, "Comma-separated routing profiles to create")
 	addBundleCmd.Flags().BoolVar(&bundlePSK, "psk", false, "Generate unique PreSharedKey per profile")
-	addBundleCmd.Flags().StringVar(&bundleOutDir, "export-dir", "", "Optional directory to immediately export 0600 .conf (and .png if --qr)")
-	addBundleCmd.Flags().BoolVar(&bundleQR, "qr", false, "Also render QR codes (PNG when --export-dir is set, terminal ANSI otherwise)")
+	addBundleCmd.Flags().StringVar(&bundleOutDir, "export-dir", "", "Optional directory to immediately export 0600 .conf files")
 	_ = addBundleCmd.MarkFlagRequired("server")
 	_ = addBundleCmd.MarkFlagRequired("inbound")
 
@@ -313,6 +296,7 @@ func addClientRecord(net *state.Network, user, customID, serverID, inboundID, pr
 	if existing, _ := net.FindClient(id); existing != nil {
 		return nil, fmt.Errorf("client %q already exists", id)
 	}
+
 	allocIP, err := net.AllocateInboundIP(serverID, inboundID)
 	if err != nil {
 		return nil, err
@@ -328,10 +312,12 @@ func addClientRecord(net *state.Network, user, customID, serverID, inboundID, pr
 			return nil, err
 		}
 	}
+
 	mtu := mtuOverride
 	if mtu <= 0 {
 		mtu = inferClientMTU(net, serverID, inboundID, profile)
 	}
+
 	cl := state.Client{
 		ID:           id,
 		User:         user,
