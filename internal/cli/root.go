@@ -38,8 +38,8 @@ func NewApp(version, commit string) *App {
 
 func (a *App) NewRootCmd() *cobra.Command {
 	root := &cobra.Command{
-		Use:           "awgmesh",
-		Short:         "Declarative CLI for managing AmneziaWG 3.1 VPN server networks over u-sing-box",
+		Use:           "u-vpnet",
+		Short:         "Declarative CLI for managing VPN server networks over u-sing-box",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Version:       fmt.Sprintf("%s (%s)", a.Version, a.Commit),
@@ -79,7 +79,7 @@ func (a *App) writeJSON(v any) error {
 }
 
 func (a *App) newInitCmd() *cobra.Command {
-	var name, engine string
+	var name string
 	var force bool
 	cmd := &cobra.Command{
 		Use:   "init",
@@ -90,7 +90,7 @@ func (a *App) newInitCmd() *cobra.Command {
 					return fmt.Errorf("state file %q already exists (use --force to overwrite)", a.StatePath)
 				}
 			}
-			net := state.NewNetwork(name, engine)
+			net := state.NewNetwork(name, state.EngineTypeUSingBox)
 			if err := a.saveState(net); err != nil {
 				return err
 			}
@@ -107,7 +107,6 @@ func (a *App) newInitCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&name, "name", "main-vpn", "Logical network name")
-	cmd.Flags().StringVar(&engine, "engine", state.EngineTypeUSingBox, "Proxy engine adapter")
 	cmd.Flags().BoolVar(&force, "force", false, "Overwrite existing state file")
 	return cmd
 }

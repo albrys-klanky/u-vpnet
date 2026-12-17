@@ -16,7 +16,7 @@ func runPhase1CLI(t *testing.T, statePath string, args ...string) string {
 	cmd := app.NewRootCmd()
 	cmd.SetArgs(append([]string{"--state", statePath}, args...))
 	if err := cmd.Execute(); err != nil {
-		t.Fatalf("awgmesh %v failed: %v\nstdout:\n%s\nstderr:\n%s", args, err, out.String(), errBuf.String())
+		t.Fatalf("u-vpnet %v failed: %v\nstdout:\n%s\nstderr:\n%s", args, err, out.String(), errBuf.String())
 	}
 	return out.String()
 }
@@ -40,7 +40,7 @@ func TestPhase1InitValidateAndGraph(t *testing.T) {
 	}
 
 	dotOut := runPhase1CLI(t, statePath, "graph", "--format", "dot")
-	if !strings.Contains(dotOut, "digraph awgmesh") {
+	if !strings.Contains(dotOut, "digraph u_vpnet") {
 		t.Fatalf("unexpected dot graph output: %s", dotOut)
 	}
 }
