@@ -30,11 +30,11 @@ const (
 )
 
 // ErrPassphraseRequired is returned when loading an encrypted network.json without a passphrase.
-var ErrPassphraseRequired = errors.New("network.json is encrypted; provide passphrase via AWGMESH_STATE_PASSPHRASE or interactive prompt")
+var ErrPassphraseRequired = errors.New("network.json is encrypted; provide passphrase via UVPNET_STATE_PASSPHRASE or interactive prompt")
 
 // EncryptedEnvelope wraps an encrypted network.json payload using Argon2id + AES-256-GCM.
 type EncryptedEnvelope struct {
-	Encrypted     bool         `json:"awgmesh_encrypted"`
+	Encrypted     bool         `json:"uvpnet_encrypted"`
 	FormatVersion int          `json:"format_version"`
 	KDF           string       `json:"kdf"`
 	KDFParams     Argon2Params `json:"kdf_params"`
@@ -50,10 +50,10 @@ type Argon2Params struct {
 	Threads uint8  `json:"threads"`
 }
 
-// IsEncryptedBytes checks whether raw bytes represent an awgmesh encrypted state envelope.
+// IsEncryptedBytes checks whether raw bytes represent a u-vpnet encrypted state envelope.
 func IsEncryptedBytes(raw []byte) bool {
 	var probe struct {
-		Encrypted bool `json:"awgmesh_encrypted"`
+		Encrypted bool `json:"uvpnet_encrypted"`
 	}
 	if err := json.Unmarshal(raw, &probe); err != nil {
 		return false
@@ -126,7 +126,7 @@ func EncryptBytes(plaintext []byte, passphrase string) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// DecryptBytes authenticates and decrypts an awgmesh encrypted state envelope.
+// DecryptBytes authenticates and decrypts a u-vpnet encrypted state envelope.
 func DecryptBytes(raw []byte, passphrase string) ([]byte, error) {
 	if passphrase == "" {
 		return nil, ErrPassphraseRequired
@@ -271,7 +271,7 @@ func DecryptFile(path, passphrase string) error {
 }
 
 func envelopeAAD(ver int, t, mem uint32, threads uint8, salt []byte) []byte {
-	return []byte(fmt.Sprintf("awgmesh:v%d:argon2id:%d:%d:%d:aes-256-gcm:%x", ver, t, mem, threads, salt))
+	return []byte(fmt.Sprintf("u-vpnet:v%d:argon2id:%d:%d:%d:aes-256-gcm:%x", ver, t, mem, threads, salt))
 }
 
 func zeroBytes(b []byte) {

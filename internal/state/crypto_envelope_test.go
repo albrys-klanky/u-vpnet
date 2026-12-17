@@ -84,19 +84,19 @@ func TestDecryptBytesRejectsExcessiveArgon2Params(t *testing.T) {
 	}{
 		{
 			name: "huge memory",
-			env:  `{"format":"awgmesh-state-enc-v1","kdf":"argon2id","kdf_params":{"time":3,"memory":99999999,"threads":4,"salt":"AAAAAAAAAAAAAAAAAAAAAA=="},"cipher":"aes-256-gcm","nonce":"AAAAAAAAAAAAAAAA","ciphertext":"AAAA"}`,
+			env:  `{"uvpnet_encrypted":true,"format_version":1,"kdf":"argon2id","kdf_params":{"time":3,"memory_kib":99999999,"threads":4},"cipher":"aes-256-gcm","salt":"AAAAAAAAAAAAAAAAAAAAAA==","nonce":"AAAAAAAAAAAAAAAA","ciphertext":"AAAA"}`,
 		},
 		{
 			name: "huge time",
-			env:  `{"format":"awgmesh-state-enc-v1","kdf":"argon2id","kdf_params":{"time":999,"memory":65536,"threads":4,"salt":"AAAAAAAAAAAAAAAAAAAAAA=="},"cipher":"aes-256-gcm","nonce":"AAAAAAAAAAAAAAAA","ciphertext":"AAAA"}`,
+			env:  `{"uvpnet_encrypted":true,"format_version":1,"kdf":"argon2id","kdf_params":{"time":999,"memory_kib":65536,"threads":4},"cipher":"aes-256-gcm","salt":"AAAAAAAAAAAAAAAAAAAAAA==","nonce":"AAAAAAAAAAAAAAAA","ciphertext":"AAAA"}`,
 		},
 		{
 			name: "huge threads",
-			env:  `{"format":"awgmesh-state-enc-v1","kdf":"argon2id","kdf_params":{"time":3,"memory":65536,"threads":64,"salt":"AAAAAAAAAAAAAAAAAAAAAA=="},"cipher":"aes-256-gcm","nonce":"AAAAAAAAAAAAAAAA","ciphertext":"AAAA"}`,
+			env:  `{"uvpnet_encrypted":true,"format_version":1,"kdf":"argon2id","kdf_params":{"time":3,"memory_kib":65536,"threads":64},"cipher":"aes-256-gcm","salt":"AAAAAAAAAAAAAAAAAAAAAA==","nonce":"AAAAAAAAAAAAAAAA","ciphertext":"AAAA"}`,
 		},
 		{
 			name: "short salt",
-			env:  `{"format":"awgmesh-state-enc-v1","kdf":"argon2id","kdf_params":{"time":3,"memory":65536,"threads":4,"salt":"AAAA"},"cipher":"aes-256-gcm","nonce":"AAAAAAAAAAAAAAAA","ciphertext":"AAAA"}`,
+			env:  `{"uvpnet_encrypted":true,"format_version":1,"kdf":"argon2id","kdf_params":{"time":3,"memory_kib":65536,"threads":4},"cipher":"aes-256-gcm","salt":"AAAA","nonce":"AAAAAAAAAAAAAAAA","ciphertext":"AAAA"}`,
 		},
 	}
 	for _, tc := range cases {

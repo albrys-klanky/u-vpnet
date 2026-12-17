@@ -25,10 +25,7 @@ func (a *App) newDoctorCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			comp, err := a.Registry.ForNetwork(netState)
-			if err != nil {
-				return err
-			}
+			comp := a.compiler()
 
 			report := ops.DiagnoseState(netState, comp)
 

@@ -21,7 +21,7 @@ func (a *App) resolvePassphrase(confirm bool) (string, error) {
 	if a.Passphrase != "" {
 		return a.Passphrase, nil
 	}
-	if env := os.Getenv("AWGMESH_STATE_PASSPHRASE"); env != "" {
+	if env := os.Getenv("UVPNET_STATE_PASSPHRASE"); env != "" {
 		return env, nil
 	}
 	fd := int(os.Stdin.Fd())

@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/albrys-klanky/u-vpnet/internal/compiler"
+	"github.com/albrys-klanky/u-vpnet/internal/compiler/usingbox"
 	"github.com/albrys-klanky/u-vpnet/internal/sshclient"
 	"github.com/albrys-klanky/u-vpnet/internal/state"
 	"github.com/albrys-klanky/u-vpnet/internal/validator"
@@ -49,7 +49,7 @@ func (r *DoctorReport) Add(scope, name string, status CheckStatus, detail string
 }
 
 // DiagnoseState runs offline graph, AWG 3.1, IPAM, and cascade MTU diagnostics on network.json.
-func DiagnoseState(netState *state.Network, comp compiler.EngineCompiler) *DoctorReport {
+func DiagnoseState(netState *state.Network, comp *usingbox.Compiler) *DoctorReport {
 	rep := &DoctorReport{OK: true}
 	vres := validator.Validate(netState)
 	if vres.HasErrors() {
@@ -75,7 +75,7 @@ func DiagnoseState(netState *state.Network, comp compiler.EngineCompiler) *Docto
 
 // DiagnoseServer runs live SSH diagnostics against a target VPS:
 // OS/arch, u-sing-box binary, systemd service, UDP inbound ports, config drift, WARP reachability, and reboot state.
-func DiagnoseServer(ctx context.Context, netState *state.Network, serverID string, comp compiler.EngineCompiler, r sshclient.Runner, paths ProxyPaths) *DoctorReport {
+func DiagnoseServer(ctx context.Context, netState *state.Network, serverID string, comp *usingbox.Compiler, r sshclient.Runner, paths ProxyPaths) *DoctorReport {
 	rep := &DoctorReport{OK: true}
 	paths = paths.withDefaults()
 
@@ -148,7 +148,7 @@ func DiagnoseServer(ctx context.Context, netState *state.Network, serverID strin
 			}
 			rep.Add(serverID, "config_drift", CheckPass, fmt.Sprintf("in sync (sha256=%s)", sum))
 		} else {
-			rep.Add(serverID, "config_drift", CheckWarn, fmt.Sprintf("drift detected (run `awgmesh proxy sync %s`)", serverID))
+			rep.Add(serverID, "config_drift", CheckWarn, fmt.Sprintf("drift detected (run `u-vpnet proxy sync %s`)", serverID))
 		}
 	}
 

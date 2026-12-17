@@ -68,7 +68,7 @@ func TestE2EAcceptanceCase(t *testing.T) {
 			ConfigPath:  filepath.Join(root, "etc/u-sing-box/config.json"),
 			ServiceName: "u-sing-box",
 			UnitPath:    filepath.Join(root, "etc/systemd/system/u-sing-box.service"),
-			SysctlPath:  filepath.Join(root, "etc/sysctl.d/99-awgmesh-udp.conf"),
+			SysctlPath:  filepath.Join(root, "etc/sysctl.d/99-u-vpnet-udp.conf"),
 			StagingDir:  filepath.Join(root, "tmp"),
 		}
 		_ = os.MkdirAll(p.StagingDir, 0o700)
@@ -155,7 +155,7 @@ func TestE2EAcceptanceCase(t *testing.T) {
 		t.Helper()
 		out, err := runCLI(paths, args...)
 		if err != nil {
-			t.Fatalf("awgmesh %v failed: %v\nstdout:\n%s", args, err, out)
+			t.Fatalf("u-vpnet %v failed: %v\nstdout:\n%s", args, err, out)
 		}
 		return out
 	}
