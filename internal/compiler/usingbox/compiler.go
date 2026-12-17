@@ -8,7 +8,6 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/albrys-klanky/u-vpnet/internal/compiler"
 	"github.com/albrys-klanky/u-vpnet/internal/state"
 	"github.com/albrys-klanky/u-vpnet/internal/validator"
 )
@@ -17,8 +16,6 @@ import (
 // u-sing-box (sing-box 1.14.9 + with_gvisor,with_awg) JSON configuration using
 // EXCLUSIVELY "type": "awg" endpoints (never "type": "wireguard").
 type Compiler struct{}
-
-var _ compiler.EngineCompiler = (*Compiler)(nil)
 
 func New() *Compiler {
 	return &Compiler{}
