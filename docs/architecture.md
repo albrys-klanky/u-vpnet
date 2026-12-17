@@ -13,7 +13,7 @@ network.json (0600, atomic write, optional encryption)
 ┌───────────────────────────────────────────────────────────┐
 │ Pure Core (zero network/SSH deps)                         │
 │  state ──► validator ──► compiler/usingbox (u-sing-box)   │
-│  crypto    awg (3.1 presets / .conf parser / QR export)   │
+│  crypto    awg (3.1 presets / .conf parser & export)      │
 └───────────────────────────────┬───────────────────────────┘
                                 │ deterministic u-sing-box JSON + SHA-256
                                 ▼
@@ -330,7 +330,7 @@ u-vpnet
 │   ├── add <user> --server <id> --inbound <id> --profile <name> [--mtu <n>] [--psk]
 │   ├── add-bundle <user> --server <id> --inbound <id> --profiles warp,nl-direct,nl-warp
 │   ├── list [--user <name>] [--server <id>]
-│   ├── export <client-id|--user <name>> [--out-dir ./out] [--qr]
+│   ├── export <client-id|--user <name>> [--out-dir ./out]
 │   └── revoke <client-id>
 │
 ├── proxy
@@ -356,7 +356,7 @@ u-vpnet
 - CLI: `init`, `validate`, `graph` + comprehensive unit tests (`go test -race ./...`).
 
 ### Phase 2 — AWG 3.1, Provider Parser, and `u-sing-box` Compiler
-- `internal/awg`: AWG 3.1 DPI-evasion presets (`rf-strict`, `rf-balanced`, `warp-obfuscate`), `.conf` parser (Cloudflare WARP / Proton VPN / Amnezia Premium), client `.conf` exporter (`on`/`off` booleans, PascalCase) + terminal and PNG QR codes (`go-qrcode`).
+- `internal/awg`: AWG 3.1 DPI-evasion presets (`rf-strict`, `rf-balanced`, `warp-obfuscate`), `.conf` parser (Cloudflare WARP / Proton VPN / Amnezia Premium), and client `.conf` exporter (`on`/`off` booleans, PascalCase, `0600`).
 - `internal/compiler` + `internal/compiler/usingbox`: deterministic compilation to `"type": "awg"` (exclusively) for `RU-VPS`, `NL-VPS`, and arbitrary graphs.
 - CLI: `inbound`, `outbound` (`import`, `add-link`), `route`, `client`, `proxy render`.
 - Acceptance-case tests + automatic verification via `u-sing-box check`.
@@ -375,7 +375,7 @@ u-vpnet
 
 ### Phase 5 — Native Cloudflare WARP API and High-Level Workflows
 - `internal/warp`: native registration (`POST /v0a2158/reg` + `PATCH /v0a2158/reg/{id}` with `warp_enabled: true`), `client_id` -> 3-byte `reserved` decoding, `--proxy` and `--via-server <id>`, `--endpoint` override, optional `--probe` of reachable WARP IP:port endpoints from the target VPS.
-- `outbound generate-warp`, `outbound import --obfuscate`, `client add-bundle`, `client export --qr`, `client revoke`.
+- `outbound generate-warp`, `outbound import --obfuscate`, `client add-bundle`, `client export`, `client revoke`.
 
 ### Phase 6 — Hardening, Diagnostics, and Documentation
 - Optional at-rest encryption of `network.json` (Argon2id + AES-256-GCM, `state encrypt`/`decrypt`).
