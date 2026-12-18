@@ -3,6 +3,7 @@ package sshclient
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/binary"
 	"encoding/pem"
 	"fmt"
@@ -21,6 +22,17 @@ import (
 // MockExecHandler handles incoming SSH exec requests on a local MockServer.
 type MockExecHandler func(cmd string) (stdout, stderr string, exitCode int)
 
+// MockExecStdinHandler handles incoming SSH exec requests that also receive stdin (e.g. sudo -S).
+type MockExecStdinHandler func(cmd, stdin string) (stdout, stderr string, exitCode int)
+
+// MockServerOptions customizes authentication modes on a MockServer.
+type MockServerOptions struct {
+	Password            string               // if non-empty, enables password auth
+	KeyboardInteractive bool                 // if true (with Password != ""), enables PAM keyboard-interactive auth
+	DisablePublicKey    bool                 // if true, rejects public key auth to test password-only servers
+	ExecWithStdin       MockExecStdinHandler // optional handler receiving stdin on sudo -S exec sessions
+}
+
 // MockServer is an in-process real SSH + SFTP + TCP-forwarding server for deterministic integration tests.
 type MockServer struct {
 	Host        string
@@ -29,17 +41,23 @@ type MockServer struct {
 	ClientKey   string // path to temporary OpenSSH Ed25519 private key accepted by this mock server
 	SFTPRoot    string
 
-	mu       sync.Mutex
-	listener net.Listener
-	handler  MockExecHandler
-	commands []string
-	closed   bool
-	wg       sync.WaitGroup
+	mu           sync.Mutex
+	listener     net.Listener
+	handler      MockExecHandler
+	stdinHandler MockExecStdinHandler
+	commands     []string
+	closed       bool
+	wg           sync.WaitGroup
 }
 
 // NewMockServer starts a local SSH + SFTP server bound to 127.0.0.1:0 with an ephemeral Ed25519 host key
 // and writes an authorized ephemeral Ed25519 client private key into tempDir.
 func NewMockServer(tempDir string, handler MockExecHandler) (*MockServer, error) {
+	return NewMockServerWithOptions(tempDir, handler, MockServerOptions{})
+}
+
+// NewMockServerWithOptions starts a local SSH + SFTP server with custom authentication options.
+func NewMockServerWithOptions(tempDir string, handler MockExecHandler, opts MockServerOptions) (*MockServer, error) {
 	_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, fmt.Errorf("generate mock host key: %w", err)
@@ -72,13 +90,36 @@ func NewMockServer(tempDir string, handler MockExecHandler) (*MockServer, error)
 	}
 
 	authKeyBytes := sshClientPub.Marshal()
-	srvCfg := &ssh.ServerConfig{
-		PublicKeyCallback: func(conn ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+	srvCfg := &ssh.ServerConfig{}
+	if !opts.DisablePublicKey {
+		srvCfg.PublicKeyCallback = func(conn ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
 			if string(key.Marshal()) == string(authKeyBytes) {
 				return &ssh.Permissions{}, nil
 			}
 			return nil, fmt.Errorf("unknown public key for %q", conn.User())
-		},
+		}
+	}
+	if opts.Password != "" {
+		expectedPass := []byte(opts.Password)
+		if !opts.KeyboardInteractive {
+			srvCfg.PasswordCallback = func(conn ssh.ConnMetadata, password []byte) (*ssh.Permissions, error) {
+				if subtle.ConstantTimeCompare(password, expectedPass) == 1 {
+					return &ssh.Permissions{}, nil
+				}
+				return nil, fmt.Errorf("invalid password for %q", conn.User())
+			}
+		} else {
+			srvCfg.KeyboardInteractiveCallback = func(conn ssh.ConnMetadata, challenge ssh.KeyboardInteractiveChallenge) (*ssh.Permissions, error) {
+				answers, err := challenge(conn.User(), "", []string{"Password: "}, []bool{false})
+				if err != nil {
+					return nil, err
+				}
+				if len(answers) == 1 && subtle.ConstantTimeCompare([]byte(answers[0]), expectedPass) == 1 {
+					return &ssh.Permissions{}, nil
+				}
+				return nil, fmt.Errorf("invalid keyboard-interactive password for %q", conn.User())
+			}
+		}
 	}
 	srvCfg.AddHostKey(hostSigner)
 
@@ -89,13 +130,14 @@ func NewMockServer(tempDir string, handler MockExecHandler) (*MockServer, error)
 	tcpAddr := ln.Addr().(*net.TCPAddr)
 
 	ms := &MockServer{
-		Host:        "127.0.0.1",
-		Port:        tcpAddr.Port,
-		Fingerprint: ssh.FingerprintSHA256(hostSigner.PublicKey()),
-		ClientKey:   keyPath,
-		SFTPRoot:    sftpRoot,
-		listener:    ln,
-		handler:     handler,
+		Host:         "127.0.0.1",
+		Port:         tcpAddr.Port,
+		Fingerprint:  ssh.FingerprintSHA256(hostSigner.PublicKey()),
+		ClientKey:    keyPath,
+		SFTPRoot:     sftpRoot,
+		listener:     ln,
+		handler:      handler,
+		stdinHandler: opts.ExecWithStdin,
 	}
 
 	ms.wg.Add(1)
@@ -230,10 +272,14 @@ func (m *MockServer) handleSession(ch ssh.Channel, requests <-chan *ssh.Request)
 			m.mu.Lock()
 			m.commands = append(m.commands, cmd)
 			h := m.handler
+			sh := m.stdinHandler
 			m.mu.Unlock()
 
 			stdout, stderr, code := "", "", 0
-			if h != nil {
+			if sh != nil && strings.HasPrefix(cmd, "sudo -S ") {
+				inBytes, _ := io.ReadAll(io.LimitReader(ch, 4096))
+				stdout, stderr, code = sh(cmd, string(inBytes))
+			} else if h != nil {
 				stdout, stderr, code = h(cmd)
 			}
 			if stdout != "" {
@@ -287,12 +333,13 @@ func GenerateRandomFingerprint() (string, error) {
 	return ssh.FingerprintSHA256(sshPub), nil
 }
 
-// StripSudoWrapper strips `sudo -n -- sh -c '...'` if present, helpful in mock handlers.
+// StripSudoWrapper strips `sudo -n -- sh -c '...'` or `sudo -S -p ” -- sh -c '...'` if present, helpful in mock handlers.
 func StripSudoWrapper(cmd string) string {
-	const prefix = "sudo -n -- sh -c '"
-	if strings.HasPrefix(cmd, prefix) && strings.HasSuffix(cmd, "'") {
-		inner := cmd[len(prefix) : len(cmd)-1]
-		return strings.ReplaceAll(inner, `'\''`, `'`)
+	for _, prefix := range []string{"sudo -n -- sh -c '", "sudo -S -p '' -- sh -c '"} {
+		if strings.HasPrefix(cmd, prefix) && strings.HasSuffix(cmd, "'") {
+			inner := cmd[len(prefix) : len(cmd)-1]
+			return strings.ReplaceAll(inner, `'\''`, `'`)
+		}
 	}
 	return cmd
 }

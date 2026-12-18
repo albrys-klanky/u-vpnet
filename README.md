@@ -6,10 +6,10 @@ Cross-platform Go CLI for declarative management of Ubuntu LTS (`x86-64`) VPN se
 
 - **Single Source of Truth (`network.json`)**: atomic persistence (`0600`, `tmp + fsync + .bak + rename`), mandatory invariant validation before every write, and optional encryption at rest (`Argon2id + AES-256-GCM` via `u-vpnet state encrypt/decrypt`).
 - **Exclusively `"type": "awg"` on `u-sing-box`**: all compiled server configurations target `u-sing-box` using `"type": "awg"` across three modes (`awg31`, `client_only` for WARP/Proton obfuscation, and `plain` for standard WireGuard compatibility).
-- **Pinned SSH/SFTP Operations**: strict `host_key_fingerprint` verification (`SHA256:...`), `ssh-agent` and `key_path` auth, `ProxyJump` (with host-key pinning on every hop), and `SOCKS5` support. Zero `InsecureIgnoreHostKey`.
+- **Pinned SSH/SFTP Operations**: strict `host_key_fingerprint` verification (`SHA256:...`), `ssh-agent`, `key_path`, password / PAM keyboard-interactive auth (`ssh.password` in `network.json`, `UVPNET_SSH_PASSWORD[_<SERVER_ID>]`, or `--ask-pass`), `server bootstrap-key`, `ProxyJump` (with host-key pinning on every hop), and `SOCKS5` support. Zero `InsecureIgnoreHostKey`.
 - **Idempotent Deploy with Auto-Rollback**: `upload tmp (0600)` -> `u-sing-box check` -> `backup` -> `atomic mv` -> `systemctl restart` -> `healthcheck` -> automatic rollback on any failure.
-- **Native Cloudflare WARP API**: account registration (`POST/PATCH /v0a2158/reg`), `client_id -> reserved [3]uint8` decoding, `--obfuscate`, `--proxy`, `--via-server`, and `--probe`.
-- **Client Bundles**: `client add-bundle` with automatic cascade MTU selection (`1220` / `1140`) and AmneziaWG 3.1 `.conf` export (`0600`).
+- **Native Cloudflare WARP & Amnezia Premium Compatibility**: WARP registration (`POST/PATCH /v0a2158/reg`), `client_id -> reserved [3]uint8` decoding, `--obfuscate`, `--proxy`, `--via-server`, `--probe`, plus full AWG 3.1 `.conf` import (`S1..S3 > 1000`, `PersistentKeepalive = 25-35`).
+- **Client Bundles & Optional Dual-Stack IPv6**: `client add-bundle` with automatic multi-hop AWG-aware cascade MTU calculation, optional `--subnet-v6` dual-stack IPv4+IPv6 IPAM/routing/export, and AmneziaWG 3.1 `.conf` export (`0600`).
 
 ---
 
@@ -41,9 +41,13 @@ u-vpnet server add ru-vps \
 u-vpnet server add nl-vps \
   --host 203.0.113.20 --user ubuntu --key-path ~/.ssh/id_ed25519 \
   --fingerprint SHA256:<nl-vps-fingerprint> --role exit --probe
+
+# For fresh VPS hosts with password-only SSH (host key fingerprint is still strictly verified):
+# u-vpnet server add fresh-vps --host 198.51.100.30 --user root --fingerprint SHA256:... --save-password --probe
+# u-vpnet server bootstrap-key fresh-vps --pub-key ~/.ssh/id_ed25519.pub --set-key-path ~/.ssh/id_ed25519 --clear-password
 ```
 
-### 2. Configure Inbounds (AWG 3.1 on Entry, Plain AWG on Exit)
+### 2. Configure Inbounds (AWG 3.1 on Entry, Plain AWG on Exit; Optional `--subnet-v6`)
 
 ```bash
 u-vpnet inbound add ru-vps ru-awg-in \

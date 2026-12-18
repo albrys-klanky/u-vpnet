@@ -45,7 +45,7 @@ Source inspection of `amnezia-vpn/amnezia-box` (`v1.260910.0`, `1672448`, `amnez
 | `workers` | `int` | no | Number of crypto worker goroutines |
 | `jc` | `uint16` | no | Number of junk packets before handshake (client option, recommended `4-12`) |
 | `jmin`, `jmax` | `uint16` | no | Junk packet size bounds: `jmin <= jmax`, `jmax > 0` when `jc > 0`, `jmax <= MaxMessageSize - overhead` |
-| `s1`, `s2`, `s3`, `s4` | `uint16` | no | Server prefix padding. When `header_protection_key != ""`, **all four must be `>= 12`** (`transport/awg/endpoint.go:257-262`). Omit (`0`) for plain WireGuard |
+| `s1`, `s2`, `s3`, `s4` | `uint16` | no | Server prefix padding. Upper limits match `u-sing-box` / `u-wireguard-go` (`s1 <= 65379`, `s2 <= 65435`, `s3 <= 65463`, `s4 <= 1280`, supporting Amnezia Premium configs with `S1..S3 > 1000`). When `header_protection_key != ""`, **all four must be `>= 12`** (`transport/awg/endpoint.go:257-262`). Omit (`0`) for plain WireGuard |
 | `h1`, `h2`, `h3`, `h4` | `*AWGUint32Range` | no | JSON number (`1`) or string (`"1"`, `"100-200"`). Must not include `0` and must not overlap (`endpoint.go:199-235`). With `header_protection_key + random_trailers`, `"1"`, `"2"`, `"3"`, `"4"` is recommended |
 | `i1`..`i5` | `string` | no | Pre-handshake CPS signatures (client option). The `u-sing-box` validator (`transport/awg/endpoint.go:422-442`) strictly accepts: `<b 0x...>` (even hex length), `<t>`, `<r N>`, `<rc N>`, `<rd N>` (`N` in `1..1000`). **Tags `<c>`, `<d>`, `<ds>`, `<dz>` are rejected.** |
 | `header_protection_key` | `string` | no | 32-byte Base64 ChaCha20 key (non-zero; server option, must match on both sides) |
@@ -64,7 +64,7 @@ Source inspection of `amnezia-vpn/amnezia-box` (`v1.260910.0`, `1672448`, `amnez
 | `public_key` | `string` | 32-byte Base64 X25519 public key |
 | `pre_shared_key` | `string` | **With underscore** (`pre_shared_key`), 32-byte Base64 |
 | `allowed_ips` | `[]string` | List of CIDRs (required for every peer) |
-| `persistent_keepalive_interval` | `*AWGUint16Range` | Number (`25`) or range (`"20-30"`) |
+| `persistent_keepalive_interval` | `*AWGUint16Range` | JSON number (`25`) or range string (`"25-35"`) |
 | `reserved` | `[]uint8` | Exactly 3 bytes (`[225, 243, 217]`) for Cloudflare WARP; allowed in plain WireGuard and client-side obfuscation (`jc`/`jmin`/`jmax`/`i1..i5`), forbidden with `s1..s4`/`h1..h4`/`header_protection_key`/`random_trailers` |
 
 ### 2.3. `"type": "awg"` Operating Modes

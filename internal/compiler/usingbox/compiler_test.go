@@ -110,7 +110,7 @@ func buildAcceptanceNetwork(t *testing.T) *state.Network {
 					PrivateKey:          linkWarpPriv,
 					PublicKey:           linkWarpPub,
 					Address:             []string{"10.20.0.3/32"},
-					PersistentKeepalive: 25,
+					PersistentKeepalive: "25",
 				},
 				{
 					ID:                  "link-nl-direct",
@@ -123,7 +123,7 @@ func buildAcceptanceNetwork(t *testing.T) *state.Network {
 					PrivateKey:          linkDirectPriv,
 					PublicKey:           linkDirectPub,
 					Address:             []string{"10.20.0.2/32"},
-					PersistentKeepalive: 25,
+					PersistentKeepalive: "25",
 				},
 				{
 					ID:              "ru-warp",
@@ -138,7 +138,7 @@ func buildAcceptanceNetwork(t *testing.T) *state.Network {
 						Port:                2408,
 						PublicKey:           warpPeerPub,
 						AllowedIPs:          []string{"0.0.0.0/0", "::/0"},
-						PersistentKeepalive: 25,
+						PersistentKeepalive: "25",
 						Reserved:            []uint8{225, 243, 217},
 					},
 					AWGClient: awg.ClientOnlyObfuscationPreset(),
@@ -188,7 +188,7 @@ func buildAcceptanceNetwork(t *testing.T) *state.Network {
 						Port:                2408,
 						PublicKey:           warpPeerPub,
 						AllowedIPs:          []string{"0.0.0.0/0", "::/0"},
-						PersistentKeepalive: 25,
+						PersistentKeepalive: "25",
 						Reserved:            []uint8{225, 243, 217},
 					},
 					WARPMeta: &state.WARPMeta{AccountID: "warp-nl", ClientID: "4fPZ"},
@@ -389,5 +389,118 @@ func TestDetouredDomainEndpointUsesDNSWarp(t *testing.T) {
 		if ep.Tag == "link-nl-direct" && ep.DomainResolver != "dns-warp" {
 			t.Fatalf("expected link-nl-direct domain_resolver=dns-warp, got %q", ep.DomainResolver)
 		}
+	}
+}
+
+func TestKeepaliveRangeAndLegacyJSONCompatibility(t *testing.T) {
+	// 1. Legacy network.json with numeric persistent_keepalive must unmarshal cleanly.
+	legacyJSON := `{"persistent_keepalive": 25}`
+	var ob state.Outbound
+	if err := json.Unmarshal([]byte(legacyJSON), &ob); err != nil {
+		t.Fatalf("unmarshal legacy numeric persistent_keepalive: %v", err)
+	}
+	if ob.PersistentKeepalive != "25" {
+		t.Fatalf("expected \"25\", got %q", ob.PersistentKeepalive)
+	}
+
+	// Range string must also unmarshal cleanly.
+	rangeJSON := `{"persistent_keepalive": "25-35"}`
+	var obRange state.Outbound
+	if err := json.Unmarshal([]byte(rangeJSON), &obRange); err != nil {
+		t.Fatalf("unmarshal range persistent_keepalive: %v", err)
+	}
+	if obRange.PersistentKeepalive != "25-35" {
+		t.Fatalf("expected \"25-35\", got %q", obRange.PersistentKeepalive)
+	}
+
+	// 2. Compiler emits single value as JSON number and range as JSON string (matching u-sing-box AWGUint16Range).
+	net := buildAcceptanceNetwork(t)
+	net.Servers[0].Outbounds[2].Peer.PersistentKeepalive = "25-35" // ru-warp
+	// link-nl-direct remains "25"
+
+	comp := New()
+	raw, err := comp.CompileServer(net, "ru-vps")
+	if err != nil {
+		t.Fatalf("CompileServer: %v", err)
+	}
+	s := string(raw)
+	if !strings.Contains(s, `"persistent_keepalive_interval": "25-35"`) {
+		t.Fatalf("expected string range persistent_keepalive_interval in compiled JSON:\n%s", s)
+	}
+	if !strings.Contains(s, `"persistent_keepalive_interval": 25`) {
+		t.Fatalf("expected numeric single persistent_keepalive_interval in compiled JSON:\n%s", s)
+	}
+}
+
+func TestCompileDualStackIPv6(t *testing.T) {
+	net := buildAcceptanceNetwork(t)
+	net.Servers[0].Inbounds[0].SubnetV6 = "fd00:10:10::/64"
+	net.Servers[0].Inbounds[0].AddressV6 = "fd00:10:10::1/64"
+	net.Servers[1].Inbounds[0].SubnetV6 = "fd00:10:20::/64"
+	net.Servers[1].Inbounds[0].AddressV6 = "fd00:10:20::1/64"
+
+	// Outbounds[0] is link-nl-warp, Outbounds[1] is link-nl-direct
+	net.Servers[0].Outbounds[0].Address = append(net.Servers[0].Outbounds[0].Address, "fd00:10:20::3/128")
+	net.Servers[0].Outbounds[1].Address = append(net.Servers[0].Outbounds[1].Address, "fd00:10:20::2/128")
+
+	net.Clients[0].AddressV6 = "fd00:10:10::2/128"
+	net.Clients[1].AddressV6 = "fd00:10:10::3/128"
+	net.Clients[2].AddressV6 = "fd00:10:10::4/128"
+
+	comp := New()
+	ruRaw, err := comp.CompileServer(net, "ru-vps")
+	if err != nil {
+		t.Fatalf("CompileServer(ru-vps): %v", err)
+	}
+	nlRaw, err := comp.CompileServer(net, "nl-vps")
+	if err != nil {
+		t.Fatalf("CompileServer(nl-vps): %v", err)
+	}
+
+	var ruDoc struct {
+		Endpoints []struct {
+			Tag     string   `json:"tag"`
+			Address []string `json:"address"`
+			Peers   []struct {
+				AllowedIPs []string `json:"allowed_ips"`
+			} `json:"peers"`
+		} `json:"endpoints"`
+		Route struct {
+			Rules []struct {
+				SourceIPCIDR []string `json:"source_ip_cidr"`
+				Outbound     string   `json:"outbound"`
+			} `json:"rules"`
+		} `json:"route"`
+	}
+	if err := json.Unmarshal(ruRaw, &ruDoc); err != nil {
+		t.Fatalf("unmarshal ru: %v", err)
+	}
+	// ru-awg-in address must include IPv6
+	if len(ruDoc.Endpoints[0].Address) != 2 || ruDoc.Endpoints[0].Address[1] != "fd00:10:10::1/64" {
+		t.Fatalf("expected dual-stack ru-awg-in address, got %v", ruDoc.Endpoints[0].Address)
+	}
+	// client peer allowed_ips must include both IPv4 and IPv6
+	var foundAliceWarpPeer bool
+	for _, p := range ruDoc.Endpoints[0].Peers {
+		if len(p.AllowedIPs) > 0 && p.AllowedIPs[0] == "10.10.0.2/32" {
+			foundAliceWarpPeer = true
+			if len(p.AllowedIPs) != 2 || p.AllowedIPs[1] != "fd00:10:10::2/128" {
+				t.Fatalf("expected dual-stack client allowed_ips for alice-warp, got %v", p.AllowedIPs)
+			}
+		}
+	}
+	if !foundAliceWarpPeer {
+		t.Fatalf("alice-warp peer 10.10.0.2/32 not found in %+v", ruDoc.Endpoints[0].Peers)
+	}
+	// route rule source_ip_cidr must include both IPv4 and IPv6 client CIDRs
+	if len(ruDoc.Route.Rules[0].SourceIPCIDR) != 2 || ruDoc.Route.Rules[0].SourceIPCIDR[1] != "fd00:10:10::2/128" {
+		t.Fatalf("expected dual-stack source_ip_cidr on route rule, got %v", ruDoc.Route.Rules[0].SourceIPCIDR)
+	}
+
+	// nl-awg-in incoming server_link peers must include both IPv4 and IPv6 addresses!
+	if !strings.Contains(string(nlRaw), `"fd00:10:20::1/64"`) ||
+		!strings.Contains(string(nlRaw), `"fd00:10:20::2/128"`) ||
+		!strings.Contains(string(nlRaw), `"fd00:10:20::3/128"`) {
+		t.Fatalf("expected dual-stack IPv6 addresses in nl-vps config:\n%s", string(nlRaw))
 	}
 }

@@ -3,6 +3,9 @@ package cli
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/albrys-klanky/u-vpnet/internal/crypto"
@@ -19,9 +22,9 @@ func (a *App) newServerCmd() *cobra.Command {
 	}
 
 	// server add
-	var host, user, keyPath, fingerprint, role, proxyJump, socks5 string
+	var host, user, keyPath, password, fingerprint, role, proxyJump, socks5 string
 	var port int
-	var probeOnAdd bool
+	var probeOnAdd, savePassword bool
 	addCmd := &cobra.Command{
 		Use:   "add <id>",
 		Short: "Register a server with pinned SSH SHA256 host key fingerprint",
@@ -35,6 +38,16 @@ func (a *App) newServerCmd() *cobra.Command {
 			if existing, _ := netState.FindServer(id); existing != nil {
 				return fmt.Errorf("server %q already exists", id)
 			}
+
+			storedPass := password
+			if savePassword && storedPass == "" {
+				p, err := a.promptSSHPassword(id, user, host)
+				if err != nil {
+					return err
+				}
+				storedPass = p
+			}
+
 			srv := state.Server{
 				ID:   id,
 				Role: role,
@@ -43,6 +56,7 @@ func (a *App) newServerCmd() *cobra.Command {
 					Port:               port,
 					User:               user,
 					KeyPath:            keyPath,
+					Password:           storedPass,
 					HostKeyFingerprint: fingerprint,
 					ProxyJump:          proxyJump,
 					SOCKS5Proxy:        socks5,
@@ -94,7 +108,9 @@ func (a *App) newServerCmd() *cobra.Command {
 	addCmd.Flags().StringVar(&host, "host", "", "Server IP or hostname (required)")
 	addCmd.Flags().IntVar(&port, "port", 22, "SSH port")
 	addCmd.Flags().StringVar(&user, "user", "ubuntu", "SSH username")
-	addCmd.Flags().StringVar(&keyPath, "key-path", "", "Path to SSH private key (optional if using ssh-agent)")
+	addCmd.Flags().StringVar(&keyPath, "key-path", "", "Path to SSH private key (optional if using ssh-agent or password)")
+	addCmd.Flags().StringVar(&password, "password", "", "Optional SSH password stored in network.json (0600; consider --save-password or 'state encrypt')")
+	addCmd.Flags().BoolVar(&savePassword, "save-password", false, "Prompt interactively for SSH password (no echo) and store it in network.json")
 	addCmd.Flags().StringVar(&fingerprint, "fingerprint", "", "Pinned SSH host key fingerprint SHA256:... (required)")
 	addCmd.Flags().StringVar(&role, "role", "", "Optional logical role (e.g. entry, exit, relay)")
 	addCmd.Flags().StringVar(&proxyJump, "proxy-jump", "", "Optional bastion server ID from network.json")
@@ -340,8 +356,99 @@ func (a *App) newServerCmd() *cobra.Command {
 	}
 	rebootCmd.Flags().DurationVar(&rebootWaitTimeout, "wait-timeout", 5*time.Minute, "Maximum time to wait for server to come back online")
 
-	serverCmd.AddCommand(addCmd, listCmd, removeCmd, statusCmd, updatesCmd, rebootCmd)
+	// server bootstrap-key
+	var pubKeyPath, setKeyPath string
+	var clearPassword bool
+	bootstrapKeyCmd := &cobra.Command{
+		Use:   "bootstrap-key <id>",
+		Short: "Install a local SSH public key into ~/.ssh/authorized_keys on a server over pinned SSH",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			serverID := args[0]
+			netState, err := a.loadState()
+			if err != nil {
+				return err
+			}
+			srv, _ := netState.FindServer(serverID)
+			if srv == nil {
+				return fmt.Errorf("server %q not found", serverID)
+			}
+			expandedPub, err := expandCLIPath(pubKeyPath)
+			if err != nil {
+				return err
+			}
+			pubKeyBytes, err := os.ReadFile(expandedPub)
+			if err != nil {
+				return fmt.Errorf("read public key %q: %w", expandedPub, err)
+			}
+
+			ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
+			defer cancel()
+
+			r, err := a.dialServer(ctx, netState, srv)
+			if err != nil {
+				return fmt.Errorf("connect %q: %w", srv.ID, err)
+			}
+			keyFP, err := ops.BootstrapSSHKey(ctx, r, pubKeyBytes)
+			_ = r.Close()
+			if err != nil {
+				return err
+			}
+
+			stateChanged := false
+			if setKeyPath != "" {
+				srv.SSH.KeyPath = setKeyPath
+				stateChanged = true
+			}
+			if clearPassword && srv.SSH.Password != "" {
+				srv.SSH.Password = ""
+				stateChanged = true
+			}
+			if stateChanged {
+				if err := a.saveState(netState); err != nil {
+					return err
+				}
+			}
+
+			if a.JSONOutput {
+				return a.writeJSON(map[string]any{
+					"server_id":       srv.ID,
+					"key_fingerprint": keyFP,
+					"key_path":        srv.SSH.KeyPath,
+					"password_saved":  srv.SSH.Password != "",
+				})
+			}
+			fmt.Fprintf(a.Out, "Installed SSH public key (%s) on %s\n", keyFP, srv.ID)
+			if setKeyPath != "" {
+				fmt.Fprintf(a.Out, "  Updated ssh.key_path = %s\n", setKeyPath)
+			}
+			if clearPassword {
+				fmt.Fprintln(a.Out, "  Cleared stored ssh.password in network.json")
+			}
+			return nil
+		},
+	}
+	bootstrapKeyCmd.Flags().StringVar(&pubKeyPath, "pub-key", "", "Path to OpenSSH public key file (e.g. ~/.ssh/id_ed25519.pub) (required)")
+	bootstrapKeyCmd.Flags().StringVar(&setKeyPath, "set-key-path", "", "Optional path to corresponding private key to save as ssh.key_path in network.json")
+	bootstrapKeyCmd.Flags().BoolVar(&clearPassword, "clear-password", false, "Clear any stored ssh.password in network.json after installing the key")
+	_ = bootstrapKeyCmd.MarkFlagRequired("pub-key")
+
+	serverCmd.AddCommand(addCmd, listCmd, removeCmd, statusCmd, updatesCmd, rebootCmd, bootstrapKeyCmd)
 	return serverCmd
+}
+
+func expandCLIPath(p string) (string, error) {
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("resolve home directory for %q: %w", p, err)
+		}
+		if p == "~" {
+			return home, nil
+		}
+		return filepath.Join(home, p[2:]), nil
+	}
+	return p, nil
 }
 
 func selectServers(netState *state.Network, args []string, all bool) ([]*state.Server, error) {
@@ -369,6 +476,7 @@ func redactServersForJSON(servers []state.Server) []state.Server {
 	out := make([]state.Server, len(servers))
 	for i, srv := range servers {
 		cp := srv
+		cp.SSH.Password = crypto.RedactSecret(srv.SSH.Password)
 		if len(srv.Inbounds) > 0 {
 			cp.Inbounds = make([]state.Inbound, len(srv.Inbounds))
 			for j, inb := range srv.Inbounds {

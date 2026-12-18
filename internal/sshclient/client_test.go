@@ -255,3 +255,211 @@ func TestSSHClientRunCancellationRaceFree(t *testing.T) {
 		t.Fatal("expected context deadline exceeded error")
 	}
 }
+
+func TestSSHClientPasswordAndKeyboardInteractiveAuth(t *testing.T) {
+	const testPass = "hunter2-secret-pass"
+
+	t.Run("password auth via cfg.Password, env, per-server env, and DialOptions", func(t *testing.T) {
+		tmp := t.TempDir()
+		srv, err := NewMockServerWithOptions(tmp, func(cmd string) (string, string, int) {
+			return "authed-ok\n", "", 0
+		}, MockServerOptions{
+			Password:         testPass,
+			DisablePublicKey: true,
+		})
+		if err != nil {
+			t.Fatalf("NewMockServerWithOptions: %v", err)
+		}
+		defer srv.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		// 1. Direct cfg.Password
+		cli, err := Dial(ctx, srv.Host, state.SSHConfig{
+			Port:               srv.Port,
+			User:               "root",
+			Password:           testPass,
+			HostKeyFingerprint: srv.Fingerprint,
+		}, DialOptions{ServerID: "ru-vps"})
+		if err != nil {
+			t.Fatalf("Dial with cfg.Password: %v", err)
+		}
+		res, err := cli.Run(ctx, "whoami")
+		_ = cli.Close()
+		if err != nil || strings.TrimSpace(res.Stdout) != "authed-ok" {
+			t.Fatalf("Run after cfg.Password auth: res=%+v err=%v", res, err)
+		}
+
+		// 2. Per-server env UVPNET_SSH_PASSWORD_RU_VPS takes precedence over global env
+		t.Setenv("UVPNET_SSH_PASSWORD", "wrong-global")
+		t.Setenv("UVPNET_SSH_PASSWORD_RU_VPS", testPass)
+		cli, err = Dial(ctx, srv.Host, state.SSHConfig{
+			Port:               srv.Port,
+			User:               "root",
+			HostKeyFingerprint: srv.Fingerprint,
+		}, DialOptions{ServerID: "ru-vps"})
+		if err != nil {
+			t.Fatalf("Dial with per-server env password: %v", err)
+		}
+		_ = cli.Close()
+
+		// 3. DialOptions.Password overrides wrong env & cfg.Password
+		cli, err = Dial(ctx, srv.Host, state.SSHConfig{
+			Port:               srv.Port,
+			User:               "root",
+			Password:           "wrong-cfg",
+			HostKeyFingerprint: srv.Fingerprint,
+		}, DialOptions{ServerID: "other-srv", Password: testPass})
+		if err != nil {
+			t.Fatalf("Dial with DialOptions.Password: %v", err)
+		}
+		_ = cli.Close()
+
+		// 4. Wrong password is rejected
+		_, err = Dial(ctx, srv.Host, state.SSHConfig{
+			Port:               srv.Port,
+			User:               "root",
+			HostKeyFingerprint: srv.Fingerprint,
+		}, DialOptions{ServerID: "other-srv", Password: "wrong-password"})
+		if err == nil {
+			t.Fatal("expected wrong password to fail authentication")
+		}
+
+		// 5. SECURITY: MitM host key mismatch is STRICTLY blocked even when password is valid!
+		wrongFP, _ := GenerateRandomFingerprint()
+		_, err = Dial(ctx, srv.Host, state.SSHConfig{
+			Port:               srv.Port,
+			User:               "root",
+			Password:           testPass,
+			HostKeyFingerprint: wrongFP,
+		}, DialOptions{ServerID: "ru-vps"})
+		if err == nil || !strings.Contains(err.Error(), "host key mismatch") {
+			t.Fatalf("SECURITY FAILURE: expected host key mismatch error under password auth, got: %v", err)
+		}
+	})
+
+	t.Run("PAM keyboard-interactive auth", func(t *testing.T) {
+		tmp := t.TempDir()
+		srv, err := NewMockServerWithOptions(tmp, func(cmd string) (string, string, int) {
+			return "ki-ok\n", "", 0
+		}, MockServerOptions{
+			Password:            testPass,
+			KeyboardInteractive: true,
+			DisablePublicKey:    true,
+		})
+		if err != nil {
+			t.Fatalf("NewMockServerWithOptions: %v", err)
+		}
+		defer srv.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		cli, err := Dial(ctx, srv.Host, state.SSHConfig{
+			Port:               srv.Port,
+			User:               "ubuntu",
+			Password:           testPass,
+			HostKeyFingerprint: srv.Fingerprint,
+		}, DialOptions{ServerID: "ki-srv"})
+		if err != nil {
+			t.Fatalf("Dial keyboard-interactive: %v", err)
+		}
+		defer cli.Close()
+		res, err := cli.Run(ctx, "echo hi")
+		if err != nil || strings.TrimSpace(res.Stdout) != "ki-ok" {
+			t.Fatalf("Run after keyboard-interactive: res=%+v err=%v", res, err)
+		}
+	})
+}
+
+func TestSSHClientRunSudoWithPasswordAndRoot(t *testing.T) {
+	const sudoSecret = "SudoSecretPass!999"
+
+	t.Run("non-root uses sudo -S stdin and redacts password from output", func(t *testing.T) {
+		tmp := t.TempDir()
+		var gotCmd, gotStdin string
+		srv, err := NewMockServerWithOptions(tmp, nil, MockServerOptions{
+			Password:         sudoSecret,
+			DisablePublicKey: true,
+			ExecWithStdin: func(cmd, stdin string) (string, string, int) {
+				gotCmd = cmd
+				gotStdin = stdin
+				// Intentionally echo secret in stderr to prove client redacts it!
+				return "ok-" + sudoSecret + "\n", "warn-" + sudoSecret + "\n", 0
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewMockServerWithOptions: %v", err)
+		}
+		defer srv.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		cli, err := Dial(ctx, srv.Host, state.SSHConfig{
+			Port:               srv.Port,
+			User:               "ubuntu",
+			Password:           sudoSecret,
+			HostKeyFingerprint: srv.Fingerprint,
+		}, DialOptions{ServerID: "ubuntu-srv"})
+		if err != nil {
+			t.Fatalf("Dial: %v", err)
+		}
+		defer cli.Close()
+
+		res, err := cli.RunSudo(ctx, "systemctl status u-sing-box")
+		if err != nil {
+			t.Fatalf("RunSudo: %v", err)
+		}
+		if !strings.HasPrefix(gotCmd, "sudo -S -p '' -- sh -c ") {
+			t.Fatalf("expected sudo -S wrapper, got cmd: %q", gotCmd)
+		}
+		if strings.Contains(gotCmd, sudoSecret) {
+			t.Fatalf("SECURITY FAILURE: password appeared in command argv: %q", gotCmd)
+		}
+		if gotStdin != sudoSecret+"\n" {
+			t.Fatalf("expected password via stdin, got %q", gotStdin)
+		}
+		if strings.Contains(res.Stdout, sudoSecret) || strings.Contains(res.Stderr, sudoSecret) {
+			t.Fatalf("SECURITY FAILURE: password was not redacted from stdout/stderr: stdout=%q stderr=%q", res.Stdout, res.Stderr)
+		}
+	})
+
+	t.Run("root runs directly without sudo wrapper", func(t *testing.T) {
+		tmp := t.TempDir()
+		var gotCmd string
+		srv, err := NewMockServerWithOptions(tmp, func(cmd string) (string, string, int) {
+			gotCmd = cmd
+			return "0\n", "", 0
+		}, MockServerOptions{
+			Password:         sudoSecret,
+			DisablePublicKey: true,
+		})
+		if err != nil {
+			t.Fatalf("NewMockServerWithOptions: %v", err)
+		}
+		defer srv.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		cli, err := Dial(ctx, srv.Host, state.SSHConfig{
+			Port:               srv.Port,
+			User:               "root",
+			Password:           sudoSecret,
+			HostKeyFingerprint: srv.Fingerprint,
+		}, DialOptions{ServerID: "root-srv"})
+		if err != nil {
+			t.Fatalf("Dial: %v", err)
+		}
+		defer cli.Close()
+
+		if _, err := cli.RunSudo(ctx, "id -u"); err != nil {
+			t.Fatalf("RunSudo as root: %v", err)
+		}
+		if gotCmd != "id -u" {
+			t.Fatalf("expected root to run directly without sudo, got %q", gotCmd)
+		}
+	})
+}

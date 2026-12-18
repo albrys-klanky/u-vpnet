@@ -264,3 +264,50 @@ func TestRebootServerStrictChecks(t *testing.T) {
 		}
 	})
 }
+
+func TestBootstrapSSHKey(t *testing.T) {
+	tmp := t.TempDir()
+	var ranCmd string
+	srv, err := sshclient.NewMockServer(tmp, func(cmd string) (string, string, int) {
+		ranCmd = cmd
+		return "ADDED\n", "", 0
+	})
+	if err != nil {
+		t.Fatalf("NewMockServer: %v", err)
+	}
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	runner, err := sshclient.Dial(ctx, srv.Host, state.SSHConfig{
+		Port:               srv.Port,
+		User:               "ubuntu",
+		KeyPath:            srv.ClientKey,
+		HostKeyFingerprint: srv.Fingerprint,
+	}, sshclient.DialOptions{})
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer runner.Close()
+
+	// Reject private key or garbage
+	if _, err := BootstrapSSHKey(ctx, runner, []byte("-----BEGIN OPENSSH PRIVATE KEY-----\n...")); err == nil {
+		t.Fatal("expected private key to be rejected by BootstrapSSHKey")
+	}
+	if _, err := BootstrapSSHKey(ctx, runner, []byte("not-a-key")); err == nil {
+		t.Fatal("expected garbage key to be rejected by BootstrapSSHKey")
+	}
+
+	const validPub = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl test@u-vpnet"
+	fp, err := BootstrapSSHKey(ctx, runner, []byte(validPub))
+	if err != nil {
+		t.Fatalf("BootstrapSSHKey: %v", err)
+	}
+	if !strings.HasPrefix(fp, "SHA256:") {
+		t.Fatalf("expected SHA256: fingerprint return value, got %q", fp)
+	}
+	if !strings.Contains(ranCmd, "authorized_keys") || !strings.Contains(ranCmd, "chmod 700") || !strings.Contains(ranCmd, "chmod 600") {
+		t.Fatalf("expected secure authorized_keys installation script, got: %s", ranCmd)
+	}
+}

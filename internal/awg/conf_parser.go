@@ -10,6 +10,7 @@ import (
 
 	"github.com/albrys-klanky/u-vpnet/internal/crypto"
 	"github.com/albrys-klanky/u-vpnet/internal/state"
+	"github.com/albrys-klanky/u-vpnet/internal/validator"
 )
 
 // ParsedConf represents a parsed WireGuard or AmneziaWG .conf file
@@ -24,7 +25,7 @@ type ParsedConf struct {
 	PeerAddress         string
 	PeerPort            int
 	PeerAllowedIPs      []string
-	PersistentKeepalive int
+	PersistentKeepalive state.Uint16Range
 	Reserved            []uint8
 	ClientID            string
 
@@ -292,11 +293,14 @@ func ParseConf(content string) (*ParsedConf, error) {
 					out.PeerAllowedIPs = append(out.PeerAllowedIPs, ensureCIDR(part))
 				}
 			case "persistentkeepalive":
-				v, err := strconv.Atoi(val)
-				if err != nil {
-					return nil, fmt.Errorf("line %d: invalid PersistentKeepalive: %w", lineNum, err)
+				if err := validator.ValidateUint16Range(val, false); err != nil {
+					return nil, fmt.Errorf("line %d: invalid PersistentKeepalive %q: %w", lineNum, val, err)
 				}
-				out.PersistentKeepalive = v
+				if strings.TrimSpace(val) == "0" {
+					out.PersistentKeepalive = ""
+				} else {
+					out.PersistentKeepalive = state.Uint16Range(strings.TrimSpace(val))
+				}
 			case "reserved":
 				res, err := parseReservedField(val)
 				if err != nil {
@@ -376,8 +380,8 @@ func (p *ParsedConf) ToOutbound(opts ImportOptions) (*state.Outbound, error) {
 	}
 
 	keepalive := p.PersistentKeepalive
-	if keepalive == 0 {
-		keepalive = 25
+	if keepalive.IsZero() {
+		keepalive = "25"
 	}
 
 	reserved := p.Reserved
