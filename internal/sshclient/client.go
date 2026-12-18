@@ -323,6 +323,9 @@ func buildAuthMethods(keyPath string) ([]ssh.AuthMethod, net.Conn, error) {
 			return nil, nil, fmt.Errorf("read SSH private key %q: %w", expanded, err)
 		}
 		signer, err := parsePrivateKey(keyBytes)
+		for i := range keyBytes {
+			keyBytes[i] = 0
+		}
 		if err != nil {
 			if agentConn != nil {
 				_ = agentConn.Close()

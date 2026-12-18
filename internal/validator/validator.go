@@ -91,7 +91,51 @@ func (r *Result) Err() error {
 	return fmt.Errorf("%s", sb.String())
 }
 
-var validIDRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+var (
+	validIDRe       = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+	validSSHUserRe  = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9._-]{0,63}$`)
+	validHostnameRe = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\.?$`)
+)
+
+// IsValidID validates an entity identifier against the strict safe allowlist
+// (leading ASCII alphanumeric, followed by alphanumeric/./_/-, max 64 chars, no "..").
+func IsValidID(id string) bool {
+	return validIDRe.MatchString(id) && !strings.Contains(id, "..")
+}
+
+func isValidID(id string) bool {
+	return IsValidID(id)
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidHostOrIP(host string) bool {
+	if host == "" || len(host) > 253 || strings.TrimSpace(host) != host {
+		return false
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Zone() == ""
+	}
+	if !validHostnameRe.MatchString(host) {
+		return false
+	}
+	trimmed := strings.TrimSuffix(host, ".")
+	lastLabel := trimmed
+	if idx := strings.LastIndexByte(trimmed, '.'); idx >= 0 {
+		lastLabel = trimmed[idx+1:]
+	}
+	return !isAllDigits(lastLabel)
+}
 
 var reservedTags = map[string]bool{
 	"direct": true,
@@ -150,7 +194,7 @@ func Validate(net *state.Network) *Result {
 		srv := &net.Servers[si]
 		sPath := fmt.Sprintf("servers[%s]", srv.ID)
 
-		if !validIDRe.MatchString(srv.ID) {
+		if !isValidID(srv.ID) {
 			res.addError(sPath+".id", "invalid server id %q", srv.ID)
 		}
 		if _, dup := serverByID[srv.ID]; dup {
@@ -159,8 +203,8 @@ func Validate(net *state.Network) *Result {
 			serverByID[srv.ID] = srv
 		}
 
-		if strings.TrimSpace(srv.Host) == "" {
-			res.addError(sPath+".host", "host must not be empty")
+		if !isValidHostOrIP(srv.Host) {
+			res.addError(sPath+".host", "host %q must be a valid IP address or DNS hostname", srv.Host)
 		}
 		validateSSH(res, sPath+".ssh", srv.SSH)
 
@@ -177,7 +221,7 @@ func Validate(net *state.Network) *Result {
 			inb := &srv.Inbounds[ii]
 			iPath := fmt.Sprintf("%s.inbounds[%s]", sPath, inb.ID)
 
-			if !validIDRe.MatchString(inb.ID) {
+			if !isValidID(inb.ID) {
 				res.addError(iPath+".id", "invalid inbound id %q", inb.ID)
 			}
 			if reservedTags[inb.ID] {
@@ -252,7 +296,7 @@ func Validate(net *state.Network) *Result {
 			ob := &srv.Outbounds[oi]
 			oPath := fmt.Sprintf("%s.outbounds[%s]", sPath, ob.ID)
 
-			if !validIDRe.MatchString(ob.ID) {
+			if !isValidID(ob.ID) {
 				res.addError(oPath+".id", "invalid outbound id %q", ob.ID)
 			}
 			if reservedTags[ob.ID] {
@@ -349,7 +393,7 @@ func Validate(net *state.Network) *Result {
 		for ri := range srv.Routes {
 			rt := &srv.Routes[ri]
 			rPath := fmt.Sprintf("%s.routes[%s]", sPath, rt.ID)
-			if !validIDRe.MatchString(rt.ID) {
+			if !isValidID(rt.ID) {
 				res.addError(rPath+".id", "invalid route id %q", rt.ID)
 			}
 			if routeIDs[rt.ID] {
@@ -464,7 +508,7 @@ func Validate(net *state.Network) *Result {
 		cl := &net.Clients[ci]
 		cPath := fmt.Sprintf("clients[%s]", cl.ID)
 
-		if !validIDRe.MatchString(cl.ID) {
+		if !isValidID(cl.ID) {
 			res.addError(cPath+".id", "invalid client id %q", cl.ID)
 		}
 		if clientIDs[cl.ID] {
@@ -558,8 +602,8 @@ func validateSSH(res *Result, path string, cfg state.SSHConfig) {
 	if cfg.Port < 1 || cfg.Port > 65535 {
 		res.addError(path+".port", "SSH port must be in 1..65535, got %d", cfg.Port)
 	}
-	if strings.TrimSpace(cfg.User) == "" {
-		res.addError(path+".user", "SSH user must not be empty")
+	if !validSSHUserRe.MatchString(cfg.User) {
+		res.addError(path+".user", "SSH user %q must be a valid username (alphanumeric, ., _, -)", cfg.User)
 	}
 	if err := crypto.ValidateSSHHostFingerprint(cfg.HostKeyFingerprint); err != nil {
 		res.addError(path+".host_key_fingerprint", "invalid SSH host key fingerprint: %v", err)
@@ -704,8 +748,8 @@ func validateExternalOutbound(res *Result, path string, ob *state.Outbound, warp
 		res.addError(path+".peer", "external outbound requires peer configuration")
 		return
 	}
-	if strings.TrimSpace(ob.Peer.Address) == "" {
-		res.addError(path+".peer.address", "peer address must not be empty")
+	if !isValidHostOrIP(ob.Peer.Address) {
+		res.addError(path+".peer.address", "peer address %q must be a valid IP address or DNS hostname", ob.Peer.Address)
 	}
 	if ob.Peer.Port < 1 || ob.Peer.Port > 65535 {
 		res.addError(path+".peer.port", "peer port must be in 1..65535, got %d", ob.Peer.Port)
@@ -766,7 +810,7 @@ func validateExternalOutbound(res *Result, path string, ob *state.Outbound, warp
 
 	if ob.Kind == state.OutboundKindWARP && ob.WARPMeta != nil && ob.WARPMeta.AccountID != "" {
 		if prev, exists := warpAccounts[ob.WARPMeta.AccountID]; exists {
-			res.addError(path+".warp_meta.account_id", "WARP account_id %q is already used by %s; each VPS must have its own unique WARP account", ob.WARPMeta.AccountID, prev)
+			res.addError(path+".warp_meta.account_id", "WARP account_id %q is already used by %s; each VPS must have its own unique WARP account", crypto.RedactSecret(ob.WARPMeta.AccountID), prev)
 		} else {
 			warpAccounts[ob.WARPMeta.AccountID] = path
 		}

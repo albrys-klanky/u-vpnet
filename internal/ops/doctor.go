@@ -73,11 +73,19 @@ func DiagnoseState(netState *state.Network, comp *usingbox.Compiler) *DoctorRepo
 	return rep
 }
 
+// DiagnoseOptions configures live SSH server diagnostics.
+type DiagnoseOptions struct {
+	Paths ProxyPaths
+	// CheckWARP opts into outbound ICMP reachability pings to configured WARP endpoints from the server.
+	// Disabled by default so doctor never emits unsolicited outbound probes from VPSes.
+	CheckWARP bool
+}
+
 // DiagnoseServer runs live SSH diagnostics against a target VPS:
-// OS/arch, u-sing-box binary, systemd service, UDP inbound ports, config drift, WARP reachability, and reboot state.
-func DiagnoseServer(ctx context.Context, netState *state.Network, serverID string, comp *usingbox.Compiler, r sshclient.Runner, paths ProxyPaths) *DoctorReport {
+// OS/arch, u-sing-box binary, systemd service, UDP inbound ports, config drift, optional WARP reachability, and reboot state.
+func DiagnoseServer(ctx context.Context, netState *state.Network, serverID string, comp *usingbox.Compiler, r sshclient.Runner, opts DiagnoseOptions) *DoctorReport {
 	rep := &DoctorReport{OK: true}
-	paths = paths.withDefaults()
+	paths := opts.Paths.withDefaults()
 
 	srv, _ := netState.FindServer(serverID)
 	if srv == nil {
@@ -152,14 +160,16 @@ func DiagnoseServer(ctx context.Context, netState *state.Network, serverID strin
 		}
 	}
 
-	// 6. WARP outbound endpoint reachability
-	for _, ob := range srv.Outbounds {
-		if ob.Kind == state.OutboundKindWARP && ob.Peer != nil {
-			pingCmd := fmt.Sprintf("ping -c 1 -W 2 %s >/dev/null 2>&1", sshclient.ShellQuote(ob.Peer.Address))
-			if _, err := r.Run(ctx, pingCmd); err != nil {
-				rep.Add(serverID, "warp_"+ob.ID, CheckWarn, fmt.Sprintf("WARP endpoint %s:%d did not respond to ping (UDP may still work; try `outbound generate-warp --probe`)", ob.Peer.Address, ob.Peer.Port))
-			} else {
-				rep.Add(serverID, "warp_"+ob.ID, CheckPass, fmt.Sprintf("WARP endpoint %s:%d reachable", ob.Peer.Address, ob.Peer.Port))
+	// 6. Optional WARP outbound endpoint reachability (opt-in only via --check-warp)
+	if opts.CheckWARP {
+		for _, ob := range srv.Outbounds {
+			if ob.Kind == state.OutboundKindWARP && ob.Peer != nil {
+				pingCmd := fmt.Sprintf("ping -c 1 -W 2 %s >/dev/null 2>&1", sshclient.ShellQuote(ob.Peer.Address))
+				if _, err := r.Run(ctx, pingCmd); err != nil {
+					rep.Add(serverID, "warp_"+ob.ID, CheckWarn, fmt.Sprintf("WARP endpoint %s:%d did not respond to ping (UDP may still work; try `outbound generate-warp --probe`)", ob.Peer.Address, ob.Peer.Port))
+				} else {
+					rep.Add(serverID, "warp_"+ob.ID, CheckPass, fmt.Sprintf("WARP endpoint %s:%d reachable", ob.Peer.Address, ob.Peer.Port))
+				}
 			}
 		}
 	}

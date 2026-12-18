@@ -14,13 +14,22 @@ import (
 
 func (a *App) newDoctorCmd() *cobra.Command {
 	var serverFilter string
-	var offlineOnly bool
+	var checkAll bool
+	var checkWARP bool
 
 	cmd := &cobra.Command{
 		Use:     "doctor",
 		Aliases: []string{"diagnose"},
-		Short:   "Diagnose network.json invariants, OS/systemd health, UDP ports, config drift, and WARP endpoints",
+		Short:   "Diagnose network.json invariants offline by default; pass --server <id> or --all for live SSH checks",
+		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if serverFilter != "" && checkAll {
+				return errors.New("specify either --server <id> or --all, not both")
+			}
+			if checkWARP && serverFilter == "" && !checkAll {
+				return errors.New("--check-warp requires --server <id> or --all")
+			}
+
 			netState, err := a.loadState()
 			if err != nil {
 				return err
@@ -29,7 +38,7 @@ func (a *App) newDoctorCmd() *cobra.Command {
 
 			report := ops.DiagnoseState(netState, comp)
 
-			if !offlineOnly {
+			if serverFilter != "" || checkAll {
 				var targets []*state.Server
 				if serverFilter != "" {
 					srv, _ := netState.FindServer(serverFilter)
@@ -52,7 +61,10 @@ func (a *App) newDoctorCmd() *cobra.Command {
 						report.Add(srv.ID, "ssh_connect", ops.CheckFail, err.Error())
 						continue
 					}
-					srvRep := ops.DiagnoseServer(ctx, netState, srv.ID, comp, r, a.proxyPaths())
+					srvRep := ops.DiagnoseServer(ctx, netState, srv.ID, comp, r, ops.DiagnoseOptions{
+						Paths:     a.proxyPaths(),
+						CheckWARP: checkWARP,
+					})
 					_ = r.Close()
 					for _, c := range srvRep.Checks {
 						report.Add(c.Scope, c.Name, c.Status, c.Detail)
@@ -80,7 +92,8 @@ func (a *App) newDoctorCmd() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&serverFilter, "server", "", "Limit live SSH checks to one server ID")
-	cmd.Flags().BoolVar(&offlineOnly, "offline", false, "Run only local network.json and compiler diagnostics without SSH")
+	cmd.Flags().StringVar(&serverFilter, "server", "", "Run live SSH diagnostics against one specific server ID")
+	cmd.Flags().BoolVar(&checkAll, "all", false, "Run live SSH diagnostics against all servers in network.json")
+	cmd.Flags().BoolVar(&checkWARP, "check-warp", false, "Opt in to remote ICMP ping checks against WARP endpoints (requires --server or --all)")
 	return cmd
 }

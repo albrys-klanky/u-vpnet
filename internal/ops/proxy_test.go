@@ -107,7 +107,7 @@ func TestDeployDiffSyncAndRollbackAgainstMockSSH(t *testing.T) {
 				return "active\n", "", 0
 			}
 			return "inactive\n", "", 3
-		case strings.Contains(c, "cp -p ") && strings.Contains(c, paths.ConfigPath):
+		case strings.Contains(c, "install -m 0600") && strings.Contains(c, paths.ConfigPath):
 			// Simulate swapScript on real temp filesystem!
 			_ = os.MkdirAll(paths.ConfigDir, 0o700)
 			if cur, err := os.ReadFile(paths.ConfigPath); err == nil {
@@ -353,7 +353,7 @@ func TestSyncProxyInitialDeployFailureNotMarkedRolledBack(t *testing.T) {
 		case strings.Contains(c, "rm -f ") && strings.Contains(c, paths.ConfigPath):
 			_ = os.Remove(paths.ConfigPath)
 			return "", "", 0
-		case strings.Contains(c, "cp -p ") && strings.Contains(c, paths.ConfigPath):
+		case strings.Contains(c, "install -m 0600") && strings.Contains(c, paths.ConfigPath):
 			_ = os.MkdirAll(paths.ConfigDir, 0o700)
 			_ = os.WriteFile(paths.ConfigPath, []byte(`{"broken":true}`), 0o600)
 			return "", "", 0

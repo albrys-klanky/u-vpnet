@@ -102,7 +102,7 @@ func TestE2EAcceptanceCase(t *testing.T) {
 					return "active\n", "", 0
 				}
 				return "inactive\n", "", 3
-			case strings.Contains(c, "cp -p ") && strings.Contains(c, p.ConfigPath):
+			case strings.Contains(c, "install -m 0600") && strings.Contains(c, p.ConfigPath):
 				_ = os.MkdirAll(p.ConfigDir, 0o700)
 				entries, _ := os.ReadDir(p.StagingDir)
 				for _, e := range entries {

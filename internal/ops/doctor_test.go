@@ -68,7 +68,7 @@ func TestDoctorStateAndLiveServer(t *testing.T) {
 	}
 	defer runner.Close()
 
-	liveRep := DiagnoseServer(ctx, netState, "ru-vps", comp, runner, paths)
+	liveRep := DiagnoseServer(ctx, netState, "ru-vps", comp, runner, DiagnoseOptions{Paths: paths})
 	if !liveRep.OK {
 		t.Fatalf("expected live DiagnoseServer OK, got %+v", liveRep)
 	}

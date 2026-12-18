@@ -32,6 +32,7 @@ func LoadWithPassphraseFunc(path string, getPassphrase func() (string, error)) (
 	if err != nil {
 		return nil, false, "", fmt.Errorf("read state file %q: %w", path, err)
 	}
+	defer zeroBytes(raw)
 
 	encrypted := IsEncryptedBytes(raw)
 	payload := raw
@@ -48,6 +49,7 @@ func LoadWithPassphraseFunc(path string, getPassphrase func() (string, error)) (
 		if err != nil {
 			return nil, true, "", err
 		}
+		defer zeroBytes(pt)
 		payload = pt
 	}
 
@@ -101,10 +103,13 @@ func SaveWithPassphrase(path string, net *Network, validateFn func(*Network) err
 	outBytes := buf.Bytes()
 	if encrypt {
 		encBytes, err := EncryptBytes(outBytes, passphrase)
+		zeroBytes(outBytes)
 		if err != nil {
 			return err
 		}
 		outBytes = encBytes
+	} else {
+		defer zeroBytes(outBytes)
 	}
 
 	return atomicWriteFile0600(path, outBytes, true)

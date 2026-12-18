@@ -174,6 +174,7 @@ func DeployProxy(ctx context.Context, netState *state.Network, serverID string, 
 	// 1. Upload u-sing-box binary to staging path and atomically install to /usr/local/bin/u-sing-box (0755).
 	stagedBin := path.Join(paths.StagingDir, fmt.Sprintf("u-sing-box.bin.%d", time.Now().UnixNano()))
 	if err := r.UploadFile(ctx, opts.Artifact.Path, stagedBin, 0o755); err != nil {
+		cleanupRemote(stagedBin)
 		return nil, fmt.Errorf("upload u-sing-box binary: %w", err)
 	}
 
@@ -201,6 +202,7 @@ rm -f %s`,
 	// 2. Upload & install hardened systemd unit.
 	stagedUnit := path.Join(paths.StagingDir, fmt.Sprintf("u-sing-box.service.%d", time.Now().UnixNano()))
 	if err := r.UploadBytes(ctx, stagedUnit, []byte(RenderSystemdUnit(paths)), 0o644); err != nil {
+		cleanupRemote(stagedUnit)
 		return nil, fmt.Errorf("upload systemd unit: %w", err)
 	}
 	unitScript := fmt.Sprintf(`set -e
@@ -251,6 +253,7 @@ systemctl enable %s`,
 	if opts.ApplySysctl {
 		stagedSysctl := path.Join(paths.StagingDir, fmt.Sprintf("u-vpnet-sysctl.%d", time.Now().UnixNano()))
 		if err := r.UploadBytes(ctx, stagedSysctl, []byte(RenderSysctlUDP()), 0o644); err != nil {
+			cleanupRemote(stagedSysctl)
 			return nil, fmt.Errorf("upload sysctl config: %w", err)
 		}
 		sysctlCmd := fmt.Sprintf(`set -e
@@ -375,6 +378,9 @@ func SyncProxy(ctx context.Context, netState *state.Network, serverID string, co
 	ts := time.Now().UnixNano()
 	tmpRemote := path.Join(paths.StagingDir, fmt.Sprintf("u-sing-box-config-%d.json", ts))
 	if err := r.UploadBytes(ctx, tmpRemote, localRaw, 0o600); err != nil {
+		cctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_, _ = r.RunSudo(cctx, "rm -f "+sshclient.ShellQuote(tmpRemote))
+		cancel()
 		return nil, fmt.Errorf("upload candidate config to %s: %w", serverID, err)
 	}
 
@@ -394,34 +400,45 @@ func SyncProxy(ctx context.Context, netState *state.Network, serverID string, co
 		return nil, fmt.Errorf("remote u-sing-box check failed on %s (live config untouched): %s (%w)", serverID, detail, err)
 	}
 
-	// Step 3 & 4: Stage candidate inside paths.ConfigDir (same filesystem as ConfigPath for atomic rename),
-	// backup existing config (0600), and atomically mv staged candidate into place.
+	// Step 3 & 4: Ensure ConfigDir permissions before setting umask 077, stage candidate on same filesystem,
+	// back up existing config directly as 0600 root:root (zero group-readable window), and atomically mv into place.
 	bakPath := paths.ConfigPath + ".bak"
 	stagedTarget := path.Join(paths.ConfigDir, fmt.Sprintf(".config.json.new.%d", ts))
 	swapScript := fmt.Sprintf(`set -e
 mkdir -p %s
-if [ -f %s ]; then
-  cp -p %s %s
-  chmod 0600 %s
+if id -u u-sing-box >/dev/null 2>&1; then
+  chown root:u-sing-box %s
+  chmod 0750 %s
 fi
+umask 077
 cp %s %s
 chown root:u-sing-box %s 2>/dev/null || true
 chmod 0640 %s 2>/dev/null || chmod 0600 %s
+if [ -f %s ]; then
+  install -m 0600 -o root -g root %s %s
+fi
 mv -f %s %s
 rm -f %s`,
 		sshclient.ShellQuote(paths.ConfigDir),
-		sshclient.ShellQuote(paths.ConfigPath),
-		sshclient.ShellQuote(paths.ConfigPath), sshclient.ShellQuote(bakPath),
-		sshclient.ShellQuote(bakPath),
+		sshclient.ShellQuote(paths.ConfigDir),
+		sshclient.ShellQuote(paths.ConfigDir),
 		sshclient.ShellQuote(tmpRemote), sshclient.ShellQuote(stagedTarget),
 		sshclient.ShellQuote(stagedTarget),
 		sshclient.ShellQuote(stagedTarget), sshclient.ShellQuote(stagedTarget),
+		sshclient.ShellQuote(paths.ConfigPath),
+		sshclient.ShellQuote(paths.ConfigPath), sshclient.ShellQuote(bakPath),
 		sshclient.ShellQuote(stagedTarget), sshclient.ShellQuote(paths.ConfigPath),
 		sshclient.ShellQuote(tmpRemote),
 	)
 	if _, err := r.RunSudo(ctx, swapScript); err != nil {
 		cctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		_, _ = r.RunSudo(cctx, fmt.Sprintf("rm -f %s %s", sshclient.ShellQuote(tmpRemote), sshclient.ShellQuote(stagedTarget)))
+		cleanupCmd := fmt.Sprintf("rm -f %s %s; if [ -f %s ]; then rm -f %s; fi",
+			sshclient.ShellQuote(tmpRemote),
+			sshclient.ShellQuote(stagedTarget),
+			sshclient.ShellQuote(paths.ConfigPath),
+			sshclient.ShellQuote(bakPath),
+		)
+		_, _ = r.RunSudo(cctx, cleanupCmd)
 		cancel()
 		return nil, fmt.Errorf("install config on %s: %w", serverID, err)
 	}
@@ -499,6 +516,12 @@ fi`,
 		}
 		return rollback(fmt.Errorf("healthcheck failed: service state=%q err=%v", stateStr, err))
 	}
+
+	// Healthcheck passed: unconditionally remove any rollback backup (including stale backups from interrupted runs)
+	// so no extra copy of private keys remains on the server.
+	cctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	_, _ = r.RunSudo(cctx, "rm -f "+sshclient.ShellQuote(bakPath))
+	cancel()
 
 	return &SyncResult{
 		ServerID:     serverID,
