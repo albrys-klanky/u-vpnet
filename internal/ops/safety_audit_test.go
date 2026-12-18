@@ -45,6 +45,7 @@ func TestServerOpsMinimalFootprintZeroLeftoversAndNoDangerousCommands(t *testing
 	serviceActive := false
 	failCheck := false
 	failHealth := false
+	failSwap := false
 	var pingCount int
 
 	srv, err := sshclient.NewMockServer(tmp, func(cmd string) (string, string, int) {
@@ -115,8 +116,18 @@ func TestServerOpsMinimalFootprintZeroLeftoversAndNoDangerousCommands(t *testing
 				}
 			}
 			return "", "", 0
-		case strings.Contains(c, "cp -p ") && strings.Contains(c, paths.ConfigPath):
+		case strings.Contains(c, "install -m 0600") && strings.Contains(c, paths.ConfigPath):
+			if strings.Contains(c, "cp -p ") {
+				t.Errorf("swapScript must not use cp -p (overrides umask 077): %s", c)
+			}
 			_ = os.MkdirAll(paths.ConfigDir, 0o700)
+			if failSwap {
+				// Simulate failure after creating .bak (e.g. disk full or mv error)
+				if cur, err := os.ReadFile(paths.ConfigPath); err == nil {
+					_ = os.WriteFile(paths.ConfigPath+".bak", cur, 0o600)
+				}
+				return "", "simulated swap failure\n", 1
+			}
 			if cur, err := os.ReadFile(paths.ConfigPath); err == nil {
 				_ = os.WriteFile(paths.ConfigPath+".bak", cur, 0o600)
 			}
@@ -139,11 +150,16 @@ func TestServerOpsMinimalFootprintZeroLeftoversAndNoDangerousCommands(t *testing
 			}
 			return "", "", 0
 		case strings.HasPrefix(c, "rm -f "):
-			// Actually remove the quoted target file(s) so leftover-file assertions are genuine!
-			for _, tok := range strings.Fields(strings.TrimPrefix(c, "rm -f ")) {
-				p := strings.Trim(tok, "'")
-				if strings.HasPrefix(p, remoteRoot) {
-					_ = os.Remove(p)
+			// Actually remove the quoted target file(s) across compound cleanup commands so leftover assertions are genuine!
+			for _, part := range strings.Split(c, ";") {
+				part = strings.TrimSpace(part)
+				if idx := strings.Index(part, "rm -f "); idx >= 0 {
+					for _, tok := range strings.Fields(part[idx+len("rm -f "):]) {
+						p := strings.Trim(tok, "';")
+						if strings.HasPrefix(p, remoteRoot) {
+							_ = os.Remove(p)
+						}
+					}
 				}
 			}
 			return "", "", 0
@@ -196,6 +212,12 @@ func TestServerOpsMinimalFootprintZeroLeftoversAndNoDangerousCommands(t *testing
 
 	comp := usingbox.New()
 
+	// Pre-plant a stale config.json.bak from a simulated prior interrupted run; initial DeployProxy must clean it up!
+	_ = os.MkdirAll(paths.ConfigDir, 0o700)
+	if err := os.WriteFile(paths.ConfigPath+".bak", []byte("stale-backup"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	// 1. Minimal DeployProxy (default: no sysctl)
 	if _, err := DeployProxy(ctx, netState, "ru-vps", comp, runner, DeployOptions{
 		Artifact:        art,
@@ -205,6 +227,9 @@ func TestServerOpsMinimalFootprintZeroLeftoversAndNoDangerousCommands(t *testing
 		Paths:           paths,
 	}); err != nil {
 		t.Fatalf("DeployProxy: %v", err)
+	}
+	if _, statErr := os.Stat(paths.ConfigPath + ".bak"); !os.IsNotExist(statErr) {
+		t.Fatalf("expected stale config.json.bak to be unconditionally removed after initial DeployProxy")
 	}
 
 	// 2. Update config -> SyncProxy must delete config.json.bak after healthcheck passes!
@@ -285,10 +310,26 @@ func TestServerOpsMinimalFootprintZeroLeftoversAndNoDangerousCommands(t *testing
 		t.Fatal("rollback did not restore exact previous config")
 	}
 
+	// 4b. Failed swapScript after creating .bak must clean up tmpRemote, stagedTarget, AND bakPath!
+	mu.Lock()
+	failHealth = false
+	failSwap = true
+	mu.Unlock()
+	if _, err := SyncProxy(ctx, netState, "ru-vps", comp, runner, SyncOptions{
+		HealthcheckWait: 10 * time.Millisecond,
+		Paths:           paths,
+	}); err == nil {
+		t.Fatal("expected swapScript failure")
+	}
+	assertRemoteFilesExact("after swapScript failure", expectedMinimal)
+	if got, _ := os.ReadFile(paths.ConfigPath); string(got) != string(liveBeforeFail) {
+		t.Fatal("live config altered after swapScript failure")
+	}
+
 	// Restore state to match live config on port 51821 and run OS ops + DiagnoseServer!
 	netState.Servers[0].Inbounds[0].ListenPort = 51821
 	mu.Lock()
-	failHealth = false
+	failSwap = false
 	mu.Unlock()
 
 	if _, err := ProbeServer(ctx, runner); err != nil {

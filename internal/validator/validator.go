@@ -93,22 +93,48 @@ func (r *Result) Err() error {
 
 var (
 	validIDRe       = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
-	validSSHUserRe  = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,64}$`)
+	validSSHUserRe  = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9._-]{0,63}$`)
 	validHostnameRe = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\.?$`)
 )
 
-func isValidID(id string) bool {
+// IsValidID validates an entity identifier against the strict safe allowlist
+// (leading ASCII alphanumeric, followed by alphanumeric/./_/-, max 64 chars, no "..").
+func IsValidID(id string) bool {
 	return validIDRe.MatchString(id) && !strings.Contains(id, "..")
+}
+
+func isValidID(id string) bool {
+	return IsValidID(id)
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func isValidHostOrIP(host string) bool {
 	if host == "" || len(host) > 253 || strings.TrimSpace(host) != host {
 		return false
 	}
-	if _, err := netip.ParseAddr(host); err == nil {
-		return true
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Zone() == ""
 	}
-	return validHostnameRe.MatchString(host)
+	if !validHostnameRe.MatchString(host) {
+		return false
+	}
+	trimmed := strings.TrimSuffix(host, ".")
+	lastLabel := trimmed
+	if idx := strings.LastIndexByte(trimmed, '.'); idx >= 0 {
+		lastLabel = trimmed[idx+1:]
+	}
+	return !isAllDigits(lastLabel)
 }
 
 var reservedTags = map[string]bool{

@@ -221,16 +221,18 @@ func (c *Client) Register(ctx context.Context) (*Account, error) {
 	}
 
 	// Step 2: Enable WARP on the newly registered device.
-	patchURL := fmt.Sprintf("%s%s/%s", c.BaseURL, DefaultAPIPath, url.PathEscape(reg.ID))
+	escapedID := url.PathEscape(reg.ID)
+	patchURL := fmt.Sprintf("%s%s/%s", c.BaseURL, DefaultAPIPath, escapedID)
+	redactedPatchURL := fmt.Sprintf("%s%s/<redacted>", c.BaseURL, DefaultAPIPath)
 	patchReq, err := http.NewRequestWithContext(ctx, http.MethodPatch, patchURL, strings.NewReader(`{"warp_enabled":true}`))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("build PATCH %s: %w", redactedPatchURL, sanitizeTransportErr(err, reg.ID, escapedID, reg.Token))
 	}
 	setWARPHeaders(patchReq, reg.Token)
 
 	patchResp, err := c.HTTPClient.Do(patchReq)
 	if err != nil {
-		return nil, fmt.Errorf("PATCH %s: %w", patchURL, err)
+		return nil, fmt.Errorf("PATCH %s: %w", redactedPatchURL, sanitizeTransportErr(err, reg.ID, escapedID, reg.Token))
 	}
 	defer patchResp.Body.Close()
 	patchBody, err := io.ReadAll(io.LimitReader(patchResp.Body, 1*1024*1024))
@@ -238,7 +240,7 @@ func (c *Client) Register(ctx context.Context) (*Account, error) {
 		return nil, fmt.Errorf("read WARP enable (PATCH) response: %w", err)
 	}
 	if patchResp.StatusCode < 200 || patchResp.StatusCode >= 300 {
-		return nil, fmt.Errorf("WARP enable (PATCH) failed: HTTP %d (%s)", patchResp.StatusCode, safeWARPErrorSummary(patchBody, reg.Token, reg.ID))
+		return nil, fmt.Errorf("WARP enable (PATCH) failed: HTTP %d (%s)", patchResp.StatusCode, safeWARPErrorSummary(patchBody, reg.Token, reg.ID, escapedID))
 	}
 	var patchStatus struct {
 		WarpEnabled bool `json:"warp_enabled"`
@@ -522,11 +524,33 @@ func safeWARPErrorSummary(body []byte, secrets ...string) string {
 		}
 	}
 	msg = strings.Join(strings.Fields(msg), " ")
-	if len(msg) > 160 {
-		msg = msg[:160] + "..."
+	if runes := []rune(msg); len(runes) > 160 {
+		msg = string(runes[:160]) + "..."
 	}
 	if msg == "" {
 		return "empty response body"
 	}
 	return msg
+}
+
+// sanitizeTransportErr unwraps *url.Error (which embeds the raw request URL) and redacts any known secrets.
+func sanitizeTransportErr(err error, secrets ...string) error {
+	if err == nil {
+		return nil
+	}
+	var uerr *url.Error
+	if errors.As(err, &uerr) && uerr.Err != nil {
+		err = uerr.Err
+	}
+	msg := err.Error()
+	redacted := msg
+	for _, s := range secrets {
+		if s != "" {
+			redacted = strings.ReplaceAll(redacted, s, "<redacted>")
+		}
+	}
+	if redacted != msg {
+		return errors.New(redacted)
+	}
+	return err
 }

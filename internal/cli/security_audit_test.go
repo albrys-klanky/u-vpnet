@@ -100,7 +100,10 @@ func TestZeroImplicitServerConnections(t *testing.T) {
 	mustOffline("", "proxy", "render", "ru-vps")
 	mustOffline("", "proxy", "render", "nl-vps")
 
-	// Doctor flag safety: --check-warp without --server/--all and --server+--all conflict must fail before dialing.
+	// Doctor flag & arg safety: positional args, --check-warp without --server/--all, and --server+--all conflict must fail before dialing.
+	if _, err := runOffline("", "doctor", "ru-vps"); err == nil {
+		t.Fatal("expected error for doctor with unexpected positional argument")
+	}
 	if _, err := runOffline("", "doctor", "--check-warp"); err == nil {
 		t.Fatal("expected error for doctor --check-warp without --server or --all")
 	}
@@ -395,7 +398,7 @@ func TestZeroExtraneousLocalFilesAndZeroImplicitHTTP(t *testing.T) {
 				return "active\n", "", 0
 			}
 			return "inactive\n", "", 3
-		case strings.Contains(c, "cp -p ") && strings.Contains(c, paths.ConfigPath):
+		case strings.Contains(c, "install -m 0600") && strings.Contains(c, paths.ConfigPath):
 			_ = os.MkdirAll(paths.ConfigDir, 0o700)
 			entries, _ := os.ReadDir(paths.StagingDir)
 			for _, e := range entries {
@@ -469,7 +472,8 @@ func TestZeroExtraneousLocalFilesAndZeroImplicitHTTP(t *testing.T) {
 	assertEmptyDir(fakeHome)
 	assertEmptyDir(fakeCache)
 
-	// 2. `USingBoxProvider.Resolve` with empty CacheDir downloads into ephemeral dir and Cleanup removes it completely!
+	// 2. End-to-end `proxy deploy ru-vps --release v1.0.0` downloads into an ephemeral temp dir
+	//    and exercises CLI `defer art.Cleanup()`, leaving ZERO files in TMPDIR, HOME, or XDG_CACHE_HOME!
 	binBytes := []byte("ELF-ephemeral-release-binary")
 	var tarBuf bytes.Buffer
 	gzw := gzip.NewWriter(&tarBuf)
@@ -501,23 +505,17 @@ func TestZeroExtraneousLocalFilesAndZeroImplicitHTTP(t *testing.T) {
 	}))
 	defer ghSrv.Close()
 
+	ephemeralTmp := filepath.Join(tmp, "ephemeral-tmpdir")
+	_ = os.MkdirAll(ephemeralTmp, 0o700)
+	t.Setenv("TMPDIR", ephemeralTmp)
+
 	ephemeralProv := binary.NewUSingBoxProvider()
 	ephemeralProv.HTTPClient = ghSrv.Client()
-	art, err := ephemeralProv.Resolve(context.Background(), binary.LinuxAMD64, binary.ResolveOptions{
-		ReleaseTag: "v1.0.0",
-		APIBaseURL: ghSrv.URL,
-	})
-	if err != nil {
-		t.Fatalf("ephemeral Resolve: %v", err)
+	ephemeralProv.APIBaseURL = ghSrv.URL
+	if err := runCLI(ephemeralProv, "", "proxy", "deploy", "ru-vps", "--release", "v1.0.0"); err != nil {
+		t.Fatalf("proxy deploy --release v1.0.0: %v", err)
 	}
-	if art.Cleanup == nil {
-		t.Fatal("expected non-nil Cleanup callback for ephemeral download")
-	}
-	ephemeralPath := art.Path
-	art.Cleanup()
-	if _, err := os.Stat(ephemeralPath); !os.IsNotExist(err) {
-		t.Fatalf("ephemeral binary was not cleaned up: %s", ephemeralPath)
-	}
+	assertEmptyDir(ephemeralTmp)
 	assertEmptyDir(fakeHome)
 	assertEmptyDir(fakeCache)
 
@@ -556,6 +554,11 @@ func TestZeroExtraneousLocalFilesAndZeroImplicitHTTP(t *testing.T) {
 
 func TestValidatorRejectsDangerousInputs(t *testing.T) {
 	fp, _ := sshclient.GenerateRandomFingerprint()
+	inPriv, inPub, _ := crypto.GenerateKeyPair()
+	clPriv, clPub, _ := crypto.GenerateKeyPair()
+	extPriv, extPub, _ := crypto.GenerateKeyPair()
+	_, extPeerPub, _ := crypto.GenerateKeyPair()
+
 	baseNet := func() *state.Network {
 		n := state.NewNetwork("sec-test", state.EngineTypeUSingBox)
 		n.Servers = []state.Server{
@@ -567,60 +570,134 @@ func TestValidatorRejectsDangerousInputs(t *testing.T) {
 					User:               "ubuntu",
 					HostKeyFingerprint: fp,
 				},
+				Inbounds: []state.Inbound{
+					{
+						ID:              "ru-in",
+						ObfuscationMode: state.ObfuscationPlain,
+						ListenPort:      51820,
+						Subnet:          "10.10.0.0/24",
+						Address:         "10.10.0.1/24",
+						MTU:             1280,
+						PrivateKey:      inPriv,
+						PublicKey:       inPub,
+					},
+				},
+				Outbounds: []state.Outbound{
+					{
+						ID:              "ext1",
+						Kind:            state.OutboundKindCustom,
+						ObfuscationMode: state.ObfuscationPlain,
+						MTU:             1280,
+						PrivateKey:      extPriv,
+						PublicKey:       extPub,
+						Address:         []string{"10.66.0.2/32"},
+						Peer: &state.OutboundPeer{
+							Address:    "162.159.192.5",
+							Port:       2408,
+							PublicKey:  extPeerPub,
+							AllowedIPs: []string{"0.0.0.0/0"},
+						},
+					},
+				},
+			},
+		}
+		n.Clients = []state.Client{
+			{
+				ID:         "alice-default",
+				User:       "alice",
+				ServerID:   "ru-vps",
+				InboundID:  "ru-in",
+				Address:    "10.10.0.2/32",
+				MTU:        1220,
+				PrivateKey: clPriv,
+				PublicKey:  clPub,
 			},
 		}
 		return n
 	}
 
+	// Sanity check: the unmodified base network must be 100% valid!
+	if err := validator.Validate(baseNet()).Err(); err != nil {
+		t.Fatalf("baseNet must be valid before mutation: %v", err)
+	}
+
 	cases := []struct {
-		name   string
-		mutate func(n *state.Network)
+		name           string
+		wantPathSuffix string
+		mutate         func(n *state.Network)
 	}{
 		{
-			name:   "shell injection in host",
-			mutate: func(n *state.Network) { n.Servers[0].Host = "198.51.100.10; rm -rf /" },
+			name:           "shell injection in host",
+			wantPathSuffix: ".host",
+			mutate:         func(n *state.Network) { n.Servers[0].Host = "198.51.100.10; rm -rf /" },
 		},
 		{
-			name:   "newline in host",
-			mutate: func(n *state.Network) { n.Servers[0].Host = "198.51.100.10\nid" },
+			name:           "newline in host",
+			wantPathSuffix: ".host",
+			mutate:         func(n *state.Network) { n.Servers[0].Host = "198.51.100.10\nid" },
 		},
 		{
-			name:   "shell injection in ssh user",
-			mutate: func(n *state.Network) { n.Servers[0].SSH.User = "root; id" },
+			name:           "IPv6 zone newline injection in host",
+			wantPathSuffix: ".host",
+			mutate:         func(n *state.Network) { n.Servers[0].Host = "fe80::1%eth0\nPostUp = id" },
 		},
 		{
-			name:   "space in ssh user",
-			mutate: func(n *state.Network) { n.Servers[0].SSH.User = "ubuntu root" },
+			name:           "IPv6 zone metacharacter injection in host",
+			wantPathSuffix: ".host",
+			mutate:         func(n *state.Network) { n.Servers[0].Host = "fe80::1%a;rm -rf /" },
 		},
 		{
-			name:   "dot-dot path traversal in server id",
-			mutate: func(n *state.Network) { n.Servers[0].ID = "srv..evil" },
+			name:           "malformed all-numeric dotted IP in host",
+			wantPathSuffix: ".host",
+			mutate:         func(n *state.Network) { n.Servers[0].Host = "999.999.999.999" },
 		},
 		{
-			name:   "slash in client id",
-			mutate: func(n *state.Network) { n.Clients = []state.Client{{ID: "../evil", ServerID: "ru-vps"}} },
+			name:           "shell injection in ssh user",
+			wantPathSuffix: ".ssh.user",
+			mutate:         func(n *state.Network) { n.Servers[0].SSH.User = "root; id" },
 		},
 		{
-			name: "shell injection in external peer address",
+			name:           "space in ssh user",
+			wantPathSuffix: ".ssh.user",
+			mutate:         func(n *state.Network) { n.Servers[0].SSH.User = "ubuntu root" },
+		},
+		{
+			name:           "leading dash option injection in ssh user",
+			wantPathSuffix: ".ssh.user",
+			mutate:         func(n *state.Network) { n.Servers[0].SSH.User = "-oProxyCommand=id" },
+		},
+		{
+			name:           "dot ssh user",
+			wantPathSuffix: ".ssh.user",
+			mutate:         func(n *state.Network) { n.Servers[0].SSH.User = "." },
+		},
+		{
+			name:           "dot-dot ssh user",
+			wantPathSuffix: ".ssh.user",
+			mutate:         func(n *state.Network) { n.Servers[0].SSH.User = ".." },
+		},
+		{
+			name:           "dot-dot path traversal in server id",
+			wantPathSuffix: ".id",
 			mutate: func(n *state.Network) {
-				priv, pub, _ := crypto.GenerateKeyPair()
-				_, peerPub, _ := crypto.GenerateKeyPair()
-				n.Servers[0].Outbounds = []state.Outbound{{
-					ID:              "ext1",
-					Kind:            state.OutboundKindCustom,
-					ObfuscationMode: state.ObfuscationPlain,
-					MTU:             1280,
-					PrivateKey:      priv,
-					PublicKey:       pub,
-					Address:         []string{"10.66.0.2/32"},
-					Peer: &state.OutboundPeer{
-						Address:    "162.159.192.5 && id",
-						Port:       2408,
-						PublicKey:  peerPub,
-						AllowedIPs: []string{"0.0.0.0/0"},
-					},
-				}}
+				n.Servers[0].ID = "srv..evil"
+				n.Clients[0].ServerID = "srv..evil"
 			},
+		},
+		{
+			name:           "slash in client id (valid client otherwise)",
+			wantPathSuffix: ".id",
+			mutate:         func(n *state.Network) { n.Clients[0].ID = "../evil" },
+		},
+		{
+			name:           "shell injection in external peer address",
+			wantPathSuffix: ".peer.address",
+			mutate:         func(n *state.Network) { n.Servers[0].Outbounds[0].Peer.Address = "162.159.192.5 && id" },
+		},
+		{
+			name:           "IPv6 zone injection in external peer address",
+			wantPathSuffix: ".peer.address",
+			mutate:         func(n *state.Network) { n.Servers[0].Outbounds[0].Peer.Address = "fe80::1%eth0\nPostUp = id" },
 		},
 	}
 
@@ -628,16 +705,30 @@ func TestValidatorRejectsDangerousInputs(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			n := baseNet()
 			tc.mutate(n)
-			if !validator.Validate(n).HasErrors() {
+			res := validator.Validate(n)
+			if !res.HasErrors() {
 				t.Fatalf("expected validator to reject %s", tc.name)
+			}
+			matched := false
+			for _, iss := range res.Errors() {
+				if strings.HasSuffix(iss.Path, tc.wantPathSuffix) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				t.Fatalf("expected error on path suffix %q for %s, got: %v", tc.wantPathSuffix, tc.name, res.Errors())
 			}
 		})
 	}
 
-	// Verify safeClientConfPath defense-in-depth directly as well.
-	for _, badID := range []string{"", "..", "../etc/passwd", "a..b", "foo/bar", `foo\bar`} {
+	// Verify safeClientConfPath defense-in-depth directly against strict validator.IsValidID allowlist.
+	for _, badID := range []string{"", ".", "..", "../etc/passwd", "a..b", "foo/bar", `foo\bar`, "alice:ads", "alice\x00", "alice\nbob", "-leading"} {
 		if _, err := safeClientConfPath("/tmp/out", badID); err == nil {
 			t.Fatalf("expected safeClientConfPath to reject %q", badID)
 		}
+	}
+	if got, err := safeClientConfPath("/tmp/out", "alice-default_1.0"); err != nil || filepath.Base(got) != "alice-default_1.0.conf" {
+		t.Fatalf("expected safeClientConfPath to accept valid id, got path=%q err=%v", got, err)
 	}
 }

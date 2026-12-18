@@ -9,6 +9,7 @@ import (
 	"github.com/albrys-klanky/u-vpnet/internal/awg"
 	"github.com/albrys-klanky/u-vpnet/internal/crypto"
 	"github.com/albrys-klanky/u-vpnet/internal/state"
+	"github.com/albrys-klanky/u-vpnet/internal/validator"
 	"github.com/spf13/cobra"
 )
 
@@ -385,7 +386,7 @@ func inferClientMTU(net *state.Network, serverID, inboundID, profile string) int
 }
 
 func safeClientConfPath(outDir, clientID string) (string, error) {
-	if clientID == "" || strings.Contains(clientID, "..") || filepath.Base(clientID) != clientID || strings.ContainsAny(clientID, `/\`) {
+	if !validator.IsValidID(clientID) {
 		return "", fmt.Errorf("refusing unsafe client export filename for id %q", clientID)
 	}
 	return filepath.Join(outDir, clientID+".conf"), nil

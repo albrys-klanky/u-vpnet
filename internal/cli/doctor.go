@@ -21,6 +21,7 @@ func (a *App) newDoctorCmd() *cobra.Command {
 		Use:     "doctor",
 		Aliases: []string{"diagnose"},
 		Short:   "Diagnose network.json invariants offline by default; pass --server <id> or --all for live SSH checks",
+		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if serverFilter != "" && checkAll {
 				return errors.New("specify either --server <id> or --all, not both")

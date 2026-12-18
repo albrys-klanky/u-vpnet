@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/albrys-klanky/u-vpnet/internal/compiler/usingbox"
 	"github.com/albrys-klanky/u-vpnet/internal/sshclient"
@@ -158,43 +159,105 @@ func TestWARPErrorResponsesSanitizeSecrets(t *testing.T) {
 	const sentinelAccount = "secret-warp-account-9999-8888"
 	const sentinelToken = "secret-warp-bearer-token-xyz123"
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method {
-		case http.MethodPost:
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id":    sentinelAccount,
-				"token": sentinelToken,
-				"config": map[string]any{
-					"client_id": "4fPZ",
-					"interface": map[string]any{"addresses": map[string]any{"v4": "172.16.0.2"}},
-					"peers": []map[string]any{{
-						"public_key": "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
-						"endpoint":   map[string]any{"v4": "162.159.192.5:2408"},
-					}},
-				},
-			})
-		case http.MethodPatch:
-			// Simulate upstream error body echoing back sensitive token and account ID.
-			w.WriteHeader(http.StatusForbidden)
-			_, _ = w.Write([]byte(`{"errors":[{"code":403,"message":"denied for ` + sentinelAccount + ` token=` + sentinelToken + `"}]}`))
-		}
-	}))
-	defer srv.Close()
+	t.Run("PATCH HTTP 403 error body redacts account_id and token", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.Method {
+			case http.MethodPost:
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"id":    sentinelAccount,
+					"token": sentinelToken,
+					"config": map[string]any{
+						"client_id": "4fPZ",
+						"interface": map[string]any{"addresses": map[string]any{"v4": "172.16.0.2"}},
+						"peers": []map[string]any{{
+							"public_key": "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
+							"endpoint":   map[string]any{"v4": "162.159.192.5:2408"},
+						}},
+					},
+				})
+			case http.MethodPatch:
+				// Simulate upstream error body echoing back sensitive token and account ID.
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"errors":[{"code":403,"message":"denied for ` + sentinelAccount + ` token=` + sentinelToken + `"}]}`))
+			}
+		}))
+		defer srv.Close()
 
-	cli, err := NewClient(ClientOptions{BaseURL: srv.URL})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = cli.Register(context.Background())
-	if err == nil {
-		t.Fatal("expected PATCH 403 error")
-	}
-	if strings.Contains(err.Error(), sentinelToken) {
-		t.Fatalf("SECRET LEAK: WARP token appeared in error message: %v", err)
-	}
-	if strings.Contains(err.Error(), sentinelAccount) {
-		t.Fatalf("SECRET LEAK: WARP account_id appeared in error message: %v", err)
-	}
+		cli, err := NewClient(ClientOptions{BaseURL: srv.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = cli.Register(context.Background())
+		if err == nil {
+			t.Fatal("expected PATCH 403 error")
+		}
+		if strings.Contains(err.Error(), sentinelToken) {
+			t.Fatalf("SECRET LEAK: WARP token appeared in error message: %v", err)
+		}
+		if strings.Contains(err.Error(), sentinelAccount) {
+			t.Fatalf("SECRET LEAK: WARP account_id appeared in error message: %v", err)
+		}
+	})
+
+	t.Run("PATCH transport error redacts account_id from URL and url.Error", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.Method {
+			case http.MethodPost:
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"id":    sentinelAccount,
+					"token": sentinelToken,
+					"config": map[string]any{
+						"client_id": "4fPZ",
+						"interface": map[string]any{"addresses": map[string]any{"v4": "172.16.0.2"}},
+						"peers": []map[string]any{{
+							"public_key": "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
+							"endpoint":   map[string]any{"v4": "162.159.192.5:2408"},
+						}},
+					},
+				})
+			case http.MethodPatch:
+				// Hijack and immediately close the connection to trigger a transport-level *url.Error!
+				if hj, ok := w.(http.Hijacker); ok {
+					conn, _, err := hj.Hijack()
+					if err == nil {
+						_ = conn.Close()
+						return
+					}
+				}
+				w.WriteHeader(http.StatusInternalServerError)
+			}
+		}))
+		defer srv.Close()
+
+		cli, err := NewClient(ClientOptions{BaseURL: srv.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = cli.Register(context.Background())
+		if err == nil {
+			t.Fatal("expected PATCH transport error")
+		}
+		if strings.Contains(err.Error(), sentinelAccount) {
+			t.Fatalf("SECRET LEAK: WARP account_id appeared in PATCH transport error: %v", err)
+		}
+		if strings.Contains(err.Error(), sentinelToken) {
+			t.Fatalf("SECRET LEAK: WARP token appeared in PATCH transport error: %v", err)
+		}
+		if !strings.Contains(err.Error(), "/<redacted>") {
+			t.Fatalf("expected redacted PATCH path in error, got: %v", err)
+		}
+	})
+
+	t.Run("safeWARPErrorSummary truncates multi-byte UTF-8 cleanly by rune count", func(t *testing.T) {
+		longCyrillic := strings.Repeat("ошибка", 40) // 240 runes, 480 bytes
+		got := safeWARPErrorSummary([]byte(longCyrillic))
+		if !utf8.ValidString(got) {
+			t.Fatalf("safeWARPErrorSummary produced invalid UTF-8: %q", got)
+		}
+		if !strings.HasSuffix(got, "...") || len([]rune(strings.TrimSuffix(got, "..."))) != 160 {
+			t.Fatalf("expected 160 runes + ellipsis, got %d runes: %q", len([]rune(got)), got)
+		}
+	})
 }
 
 func TestWARPProxyAndTunnelNeverBypassDirectly(t *testing.T) {

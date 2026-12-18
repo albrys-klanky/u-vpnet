@@ -1,10 +1,6 @@
 package binary
 
-import (
-	"fmt"
-	"os"
-	"path/filepath"
-)
+import "fmt"
 
 // Platform identifies the target OS and CPU architecture for a proxy binary.
 type Platform struct {
@@ -36,14 +32,6 @@ type ResolveOptions struct {
 	RepoName    string // Defaults to "u-sing-box"
 	APIBaseURL  string // Overridable GitHub API base URL for testing
 	AllowBuild  bool   // Opt-in local Go cross-compilation fallback if release unavailable
-}
-
-// DefaultCacheDir returns ~/.cache/u-vpnet/bin (or os.TempDir fallback).
-func DefaultCacheDir() string {
-	if base, err := os.UserCacheDir(); err == nil && base != "" {
-		return filepath.Join(base, "u-vpnet", "bin")
-	}
-	return filepath.Join(os.TempDir(), "u-vpnet-bin-cache")
 }
 
 // ValidatePlatform checks OS/Arch fields.

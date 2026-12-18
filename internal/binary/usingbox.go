@@ -38,6 +38,7 @@ const (
 //     pinned to the configured commit and cached locally.
 type USingBoxProvider struct {
 	HTTPClient *http.Client
+	APIBaseURL string // Optional GitHub API base URL override (used when ResolveOptions.APIBaseURL is empty)
 }
 
 func NewUSingBoxProvider() *USingBoxProvider {
@@ -122,7 +123,11 @@ func (p *USingBoxProvider) Resolve(ctx context.Context, target Platform, opts Re
 	}
 
 	// Mode 2: GitHub Releases download with strict SHA256SUMS check.
-	relArt, relErr := p.resolveFromGitHubRelease(ctx, target, owner, repo, opts.ReleaseTag, opts.APIBaseURL, cacheDir)
+	apiBase := opts.APIBaseURL
+	if apiBase == "" {
+		apiBase = p.APIBaseURL
+	}
+	relArt, relErr := p.resolveFromGitHubRelease(ctx, target, owner, repo, opts.ReleaseTag, apiBase, cacheDir)
 	if relErr == nil {
 		return attachCleanup(relArt), nil
 	}

@@ -32,6 +32,7 @@ func LoadWithPassphraseFunc(path string, getPassphrase func() (string, error)) (
 	if err != nil {
 		return nil, false, "", fmt.Errorf("read state file %q: %w", path, err)
 	}
+	defer zeroBytes(raw)
 
 	encrypted := IsEncryptedBytes(raw)
 	payload := raw
