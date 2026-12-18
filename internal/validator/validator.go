@@ -24,7 +24,6 @@ const (
 	wgMessageInitiationSize      = 148           // device.MessageInitiationSize
 	wgMessageResponseSize        = 92            // device.MessageResponseSize
 	wgMessageCookieReplySize     = 64            // device.MessageCookieReplySize
-	wgMessageTransportSize       = 32            // device.MessageTransportSize (16 header + 16 tag)
 
 	MaxAWGS1   = wgMaxMessageSize - wgEncapsulatingTransportSize - wgMessageInitiationSize  // 65379
 	MaxAWGS2   = wgMaxMessageSize - wgEncapsulatingTransportSize - wgMessageResponseSize    // 65435
@@ -320,7 +319,7 @@ func Validate(net *state.Network) *Result {
 			// Optional dual-stack IPv6 subnet & address.
 			if strings.TrimSpace(inb.SubnetV6) != "" {
 				subnetV6, err := netip.ParsePrefix(inb.SubnetV6)
-				if err != nil || !subnetV6.Addr().Is6() {
+				if err != nil || !subnetV6.Addr().Is6() || subnetV6.Addr().Is4In6() {
 					res.addError(iPath+".subnet_v6", "subnet_v6 %q must be a valid IPv6 CIDR", inb.SubnetV6)
 				} else if subnetV6.Bits() > 126 {
 					res.addError(iPath+".subnet_v6", "subnet_v6 %q is too small (must be /126 or larger)", inb.SubnetV6)
@@ -336,9 +335,9 @@ func Validate(net *state.Network) *Result {
 					res.addError(iPath+".address_v6", "address_v6 is required when subnet_v6 is set")
 				} else {
 					addrV6, err := netip.ParsePrefix(inb.AddressV6)
-					if err != nil || !addrV6.Addr().Is6() {
+					if err != nil || !addrV6.Addr().Is6() || addrV6.Addr().Is4In6() {
 						res.addError(iPath+".address_v6", "address_v6 %q must be a valid IPv6 CIDR", inb.AddressV6)
-					} else if subnetV6.IsValid() {
+					} else if subnetV6.IsValid() && subnetV6.Addr().Is6() && !subnetV6.Addr().Is4In6() {
 						if !subnetV6.Contains(addrV6.Addr()) {
 							res.addError(iPath+".address_v6", "address_v6 %s is outside subnet_v6 %s", inb.AddressV6, inb.SubnetV6)
 						} else if addrV6.Addr() == subnetV6.Masked().Addr() {
@@ -602,28 +601,29 @@ func Validate(net *state.Network) *Result {
 						}
 					}
 				}
+				if len(ob.Address) > 2 {
+					res.addError(oPath+".address", "server_link supports at most 2 addresses (IPv4 /32 and optional IPv6 /128), got %d", len(ob.Address))
+				}
 				if len(ob.Address) > 1 {
 					if strings.TrimSpace(targetInb.SubnetV6) == "" {
 						res.addError(oPath+".address[1]", "extra server_link address %q requires target inbound %s/%s to configure subnet_v6", ob.Address[1], targetSrv.ID, targetInb.ID)
-					} else if targetSubnetV6, err6 := netip.ParsePrefix(targetInb.SubnetV6); err6 == nil {
+					} else if targetSubnetV6, err6 := netip.ParsePrefix(targetInb.SubnetV6); err6 == nil && targetSubnetV6.Addr().Is6() && !targetSubnetV6.Addr().Is4In6() {
 						linkAddr6, errA := netip.ParsePrefix(ob.Address[1])
-						if errA == nil {
-							if !linkAddr6.Addr().Is6() || linkAddr6.Bits() != 128 {
-								res.addError(oPath+".address[1]", "server_link IPv6 address %q must be an IPv6 /128", ob.Address[1])
-							} else if !targetSubnetV6.Contains(linkAddr6.Addr()) {
-								res.addError(oPath+".address[1]", "server_link IPv6 address %s is outside target inbound subnet_v6 %s", ob.Address[1], targetInb.SubnetV6)
-							} else if linkAddr6.Addr() == targetSubnetV6.Masked().Addr() {
-								res.addError(oPath+".address[1]", "server_link IPv6 address %s is the subnet router anycast address of %s", ob.Address[1], targetInb.SubnetV6)
+						if errA != nil || !linkAddr6.Addr().Is6() || linkAddr6.Addr().Is4In6() || linkAddr6.Bits() != 128 {
+							res.addError(oPath+".address[1]", "server_link IPv6 address %q must be a valid IPv6 /128", ob.Address[1])
+						} else if !targetSubnetV6.Contains(linkAddr6.Addr()) {
+							res.addError(oPath+".address[1]", "server_link IPv6 address %s is outside target inbound subnet_v6 %s", ob.Address[1], targetInb.SubnetV6)
+						} else if linkAddr6.Addr() == targetSubnetV6.Masked().Addr() {
+							res.addError(oPath+".address[1]", "server_link IPv6 address %s is the subnet router anycast address of %s", ob.Address[1], targetInb.SubnetV6)
+						} else {
+							key := targetSrv.ID + "/" + targetInb.ID
+							if inboundUsedIPs[key] == nil {
+								inboundUsedIPs[key] = make(map[netip.Addr]string)
+							}
+							if prev, taken := inboundUsedIPs[key][linkAddr6.Addr()]; taken {
+								res.addError(oPath+".address[1]", "IPv6 %s already assigned to %s on %s", linkAddr6.Addr(), prev, key)
 							} else {
-								key := targetSrv.ID + "/" + targetInb.ID
-								if inboundUsedIPs[key] == nil {
-									inboundUsedIPs[key] = make(map[netip.Addr]string)
-								}
-								if prev, taken := inboundUsedIPs[key][linkAddr6.Addr()]; taken {
-									res.addError(oPath+".address[1]", "IPv6 %s already assigned to %s on %s", linkAddr6.Addr(), prev, key)
-								} else {
-									inboundUsedIPs[key][linkAddr6.Addr()] = oPath
-								}
+								inboundUsedIPs[key][linkAddr6.Addr()] = oPath
 							}
 						}
 					}
@@ -702,10 +702,10 @@ func Validate(net *state.Network) *Result {
 				res.addError(cPath+".address_v6", "client address_v6 %q requires inbound %s/%s to configure subnet_v6", cl.AddressV6, srv.ID, inb.ID)
 			} else {
 				addr6, err := netip.ParsePrefix(cl.AddressV6)
-				if err != nil || !addr6.Addr().Is6() || addr6.Bits() != 128 {
+				if err != nil || !addr6.Addr().Is6() || addr6.Addr().Is4In6() || addr6.Bits() != 128 {
 					res.addError(cPath+".address_v6", "client address_v6 %q must be a valid IPv6 /128 CIDR", cl.AddressV6)
 				} else {
-					if subnet6, err := netip.ParsePrefix(inb.SubnetV6); err == nil {
+					if subnet6, err := netip.ParsePrefix(inb.SubnetV6); err == nil && subnet6.Addr().Is6() && !subnet6.Addr().Is4In6() {
 						if !subnet6.Contains(addr6.Addr()) {
 							res.addError(cPath+".address_v6", "client address_v6 %s is outside inbound subnet_v6 %s", cl.AddressV6, inb.SubnetV6)
 						} else if addr6.Addr() == subnet6.Masked().Addr() {

@@ -572,3 +572,48 @@ func TestValidateDualStackIPv6(t *testing.T) {
 		}
 	})
 }
+
+func TestValidateServerLinkAddressAndIPv4MappedIPv6(t *testing.T) {
+	t.Run("rejects malformed server_link address[1]", func(t *testing.T) {
+		net := buildValidAcceptanceNetwork(t)
+		net.Servers[0].Outbounds[1].Address = append(net.Servers[0].Outbounds[1].Address, "not-a-cidr")
+		res := Validate(net)
+		if !res.HasErrors() || !strings.Contains(res.Err().Error(), "invalid CIDR") {
+			t.Fatalf("expected invalid CIDR error, got: %v", res.Err())
+		}
+		net.Servers[1].Inbounds[0].SubnetV6 = "fd00:10:20::/64"
+		net.Servers[1].Inbounds[0].AddressV6 = "fd00:10:20::1/64"
+		res = Validate(net)
+		if !res.HasErrors() || !strings.Contains(res.Err().Error(), "must be a valid IPv6 /128") {
+			t.Fatalf("expected valid IPv6 /128 error, got: %v", res.Err())
+		}
+	})
+
+	t.Run("rejects more than 2 addresses on server_link", func(t *testing.T) {
+		net := buildValidAcceptanceNetwork(t)
+		net.Servers[1].Inbounds[0].SubnetV6 = "fd00:10:20::/64"
+		net.Servers[1].Inbounds[0].AddressV6 = "fd00:10:20::1/64"
+		net.Servers[0].Outbounds[1].Address = append(net.Servers[0].Outbounds[1].Address, "fd00:10:20::2/128", "fd00:10:20::99/128")
+		res := Validate(net)
+		if !res.HasErrors() || !strings.Contains(res.Err().Error(), "at most 2 addresses") {
+			t.Fatalf("expected at most 2 addresses error, got: %v", res.Err())
+		}
+	})
+
+	t.Run("rejects IPv4-mapped IPv6 prefixes", func(t *testing.T) {
+		net := buildValidAcceptanceNetwork(t)
+		net.Servers[0].Inbounds[0].SubnetV6 = "::ffff:10.0.0.0/120"
+		net.Servers[0].Inbounds[0].AddressV6 = "::ffff:10.0.0.1/120"
+		net.Clients[0].AddressV6 = "::ffff:10.0.0.2/128"
+		res := Validate(net)
+		if !res.HasErrors() {
+			t.Fatal("expected IPv4-mapped IPv6 prefixes to be rejected")
+		}
+		errMsg := res.Err().Error()
+		for _, want := range []string{"subnet_v6", "address_v6"} {
+			if !strings.Contains(errMsg, want) {
+				t.Fatalf("expected %s error for IPv4-mapped IPv6, got:\n%s", want, errMsg)
+			}
+		}
+	})
+}

@@ -296,10 +296,14 @@ func ParseConf(content string) (*ParsedConf, error) {
 				if err := validator.ValidateUint16Range(val, false); err != nil {
 					return nil, fmt.Errorf("line %d: invalid PersistentKeepalive %q: %w", lineNum, val, err)
 				}
-				if strings.TrimSpace(val) == "0" {
+				norm := strings.TrimSpace(val)
+				if lo, hi, ok := strings.Cut(norm, "-"); ok {
+					norm = strings.TrimSpace(lo) + "-" + strings.TrimSpace(hi)
+				}
+				if norm == "0" || norm == "0-0" {
 					out.PersistentKeepalive = ""
 				} else {
-					out.PersistentKeepalive = state.Uint16Range(strings.TrimSpace(val))
+					out.PersistentKeepalive = state.Uint16Range(norm)
 				}
 			case "reserved":
 				res, err := parseReservedField(val)

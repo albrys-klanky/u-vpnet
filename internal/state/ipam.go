@@ -121,32 +121,32 @@ func (n *Network) AllocateInboundIPv6(serverID, inboundID string) (string, error
 	if err != nil {
 		return "", fmt.Errorf("invalid inbound subnet_v6 %q: %w", inb.SubnetV6, err)
 	}
-	if !subnet.Addr().Is6() {
+	if !subnet.Addr().Is6() || subnet.Addr().Is4In6() {
 		return "", fmt.Errorf("inbound subnet_v6 %q must be IPv6", inb.SubnetV6)
 	}
 	subnet = subnet.Masked()
 
 	used := make(map[netip.Addr]struct{})
-	if addrPrefix, err := netip.ParsePrefix(inb.AddressV6); err == nil && addrPrefix.Addr().Is6() {
+	if addrPrefix, err := netip.ParsePrefix(inb.AddressV6); err == nil && addrPrefix.Addr().Is6() && !addrPrefix.Addr().Is4In6() {
 		used[addrPrefix.Addr()] = struct{}{}
 	}
 	for _, c := range n.Clients {
 		if c.ServerID == serverID && c.InboundID == inboundID && c.AddressV6 != "" {
-			if p, err := netip.ParsePrefix(c.AddressV6); err == nil && p.Addr().Is6() {
+			if p, err := netip.ParsePrefix(c.AddressV6); err == nil && p.Addr().Is6() && !p.Addr().Is4In6() {
 				used[p.Addr()] = struct{}{}
 			}
 		}
 	}
 	for _, link := range n.IncomingLinksToInbound(serverID, inboundID) {
 		for _, a := range link.Outbound.Address {
-			if p, err := netip.ParsePrefix(a); err == nil && p.Addr().Is6() {
+			if p, err := netip.ParsePrefix(a); err == nil && p.Addr().Is6() && !p.Addr().Is4In6() {
 				used[p.Addr()] = struct{}{}
 			}
 		}
 	}
 
 	networkAddr := subnet.Addr()
-	// Scan sequentially starting at ::1; cap iteration to avoid infinite loop on malformed huge used sets.
+	// Scan sequentially starting at ::1 (terminates after at most len(used)+1 steps).
 	for cur := networkAddr.Next(); cur.IsValid() && subnet.Contains(cur); cur = cur.Next() {
 		if _, taken := used[cur]; !taken {
 			return cur.String() + "/128", nil

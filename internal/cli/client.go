@@ -495,6 +495,10 @@ func inferClientMTU(net *state.Network, serverID, inboundID, profile string) int
 }
 
 func outboundHopOverhead(net *state.Network, ob *state.Outbound) int {
+	return outboundHopOverheadWithCPA(net, ob, true)
+}
+
+func outboundHopOverheadWithCPA(net *state.Network, ob *state.Outbound, includeMaxCPA bool) int {
 	var srvAWG *state.AWGServerConfig
 	if ob.Kind == state.OutboundKindServerLink {
 		if tSrv, _ := net.FindServer(ob.TargetServerID); tSrv != nil {
@@ -505,7 +509,11 @@ func outboundHopOverhead(net *state.Network, ob *state.Outbound) int {
 	} else {
 		srvAWG = ob.AWGServer
 	}
-	return validator.AWGHopOverhead(ob.ObfuscationMode, srvAWG, ob.AWGClient, nil)
+	var cliAWG *state.AWGClientConfig
+	if includeMaxCPA {
+		cliAWG = ob.AWGClient
+	}
+	return validator.AWGHopOverhead(ob.ObfuscationMode, srvAWG, cliAWG, nil)
 }
 
 func safeClientConfPath(outDir, clientID string) (string, error) {

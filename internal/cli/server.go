@@ -110,7 +110,7 @@ func (a *App) newServerCmd() *cobra.Command {
 	addCmd.Flags().IntVar(&port, "port", 22, "SSH port")
 	addCmd.Flags().StringVar(&user, "user", "ubuntu", "SSH username")
 	addCmd.Flags().StringVar(&keyPath, "key-path", "", "Path to SSH private key (optional if using ssh-agent or password)")
-	addCmd.Flags().StringVar(&password, "password", "", "Optional SSH password stored in network.json (0600; consider --save-password or 'state encrypt')")
+	addCmd.Flags().StringVar(&password, "password", "", "Optional SSH password stored in network.json (EXPOSED in ps/shell history; prefer --save-password, --ask-pass, or UVPNET_SSH_PASSWORD)")
 	addCmd.Flags().BoolVar(&savePassword, "save-password", false, "Prompt interactively for SSH password (no echo) and store it in network.json")
 	addCmd.Flags().StringVar(&fingerprint, "fingerprint", "", "Pinned SSH host key fingerprint SHA256:... (required)")
 	addCmd.Flags().StringVar(&role, "role", "", "Optional logical role (e.g. entry, exit, relay)")
@@ -396,13 +396,25 @@ func (a *App) newServerCmd() *cobra.Command {
 				return err
 			}
 
+			if clearPassword && setKeyPath != "" {
+				expandedKey, err := expandCLIPath(setKeyPath)
+				if err != nil {
+					return err
+				}
+				if info, err := os.Stat(expandedKey); err != nil || info.IsDir() {
+					return fmt.Errorf("refusing to clear stored password: --set-key-path %q is not a readable local file", setKeyPath)
+				}
+			}
+
 			stateChanged := false
+			passwordCleared := false
 			if setKeyPath != "" {
 				srv.SSH.KeyPath = setKeyPath
 				stateChanged = true
 			}
 			if clearPassword && srv.SSH.Password != "" {
 				srv.SSH.Password = ""
+				passwordCleared = true
 				stateChanged = true
 			}
 			if stateChanged {
@@ -413,17 +425,18 @@ func (a *App) newServerCmd() *cobra.Command {
 
 			if a.JSONOutput {
 				return a.writeJSON(map[string]any{
-					"server_id":       srv.ID,
-					"key_fingerprint": keyFP,
-					"key_path":        srv.SSH.KeyPath,
-					"password_saved":  srv.SSH.Password != "",
+					"server_id":        srv.ID,
+					"key_fingerprint":  keyFP,
+					"key_path":         srv.SSH.KeyPath,
+					"password_saved":   srv.SSH.Password != "",
+					"password_cleared": passwordCleared,
 				})
 			}
 			fmt.Fprintf(a.Out, "Installed SSH public key (%s) on %s\n", keyFP, srv.ID)
 			if setKeyPath != "" {
 				fmt.Fprintf(a.Out, "  Updated ssh.key_path = %s\n", setKeyPath)
 			}
-			if clearPassword {
+			if passwordCleared {
 				fmt.Fprintln(a.Out, "  Cleared stored ssh.password in network.json")
 			}
 			return nil
@@ -516,15 +529,26 @@ func (a *App) newServerCmd() *cobra.Command {
 			}
 
 			// If outbound detours through another tunnel, cap recommendation below the parent tunnel MTU.
+			detourNote := ""
 			if ob != nil && ob.Detour != "" {
 				if parentOB, _ := srv.FindOutbound(ob.Detour); parentOB != nil && parentOB.MTU > 0 {
+					detourNote = fmt.Sprintf("note: ping measured host underlay path; outbound detours through %q (MTU %d), so tunnel MTU is capped accordingly", parentOB.ID, parentOB.MTU)
 					capWorst := parentOB.MTU - overheadWorst
 					if res.RecommendedMTU > 0 && capWorst < res.RecommendedMTU {
-						res.RecommendedMTU = capWorst
+						if capWorst < validator.MinSupportedMTU {
+							res.RecommendedMTU = 0
+							res.Warning = fmt.Sprintf("parent detour %q MTU %d minus worst-case overhead %d gives %d (< %d)", parentOB.ID, parentOB.MTU, overheadWorst, capWorst, validator.MinSupportedMTU)
+						} else {
+							res.RecommendedMTU = capWorst
+						}
 					}
 					capTyp := parentOB.MTU - overheadTypical
 					if res.TypicalMTU > 0 && capTyp < res.TypicalMTU {
-						res.TypicalMTU = capTyp
+						if capTyp < validator.MinSupportedMTU {
+							res.TypicalMTU = 0
+						} else {
+							res.TypicalMTU = capTyp
+						}
 					}
 				}
 			}
@@ -569,11 +593,17 @@ func (a *App) newServerCmd() *cobra.Command {
 				if res.Warning != "" {
 					payload["warning"] = res.Warning
 				}
+				if detourNote != "" {
+					payload["note"] = detourNote
+				}
 				return a.writeJSON(payload)
 			}
 
 			fmt.Fprintf(a.Out, "Path MTU from %s -> %s (%s): %d bytes (%d probes)\n",
 				srv.ID, res.TargetHost, res.Family, res.PathMTU, res.Probes)
+			if detourNote != "" {
+				fmt.Fprintf(a.Out, "  %s\n", detourNote)
+			}
 			if res.RecommendedMTU > 0 {
 				fmt.Fprintf(a.Out, "  Recommended tunnel MTU (worst-case overhead %d): %d\n", overheadWorst, res.RecommendedMTU)
 			}
@@ -602,21 +632,7 @@ func (a *App) newServerCmd() *cobra.Command {
 }
 
 func outboundHopTypicalOverhead(net *state.Network, ob *state.Outbound) int {
-	var srvAWG *state.AWGServerConfig
-	if ob.Kind == state.OutboundKindServerLink {
-		if tSrv, _ := net.FindServer(ob.TargetServerID); tSrv != nil {
-			if tInb, _ := tSrv.FindInbound(ob.TargetInboundID); tInb != nil {
-				srvAWG = tInb.AWG
-			}
-		}
-	} else {
-		srvAWG = ob.AWGServer
-	}
-	extra := 0
-	if ob.ObfuscationMode == state.ObfuscationAWG31 && srvAWG != nil && srvAWG.S4 > 0 {
-		extra = srvAWG.S4
-	}
-	return validator.WireGuardBaseOverhead + extra
+	return outboundHopOverheadWithCPA(net, ob, false)
 }
 
 func expandCLIPath(p string) (string, error) {

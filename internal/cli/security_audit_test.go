@@ -819,18 +819,40 @@ func TestCLISSHPasswordAndBootstrapKey(t *testing.T) {
 		t.Fatalf("server status with stored password failed: err=%v out=%s", err, statusOut)
 	}
 
-	// 4. `server bootstrap-key vps1 --pub-key <file> --set-key-path <key> --clear-password`
+	// 4a. Refusing to clear stored password if --set-key-path does not exist locally.
 	pubPath := filepath.Join(tmp, "id_ed25519.pub")
 	const validPub = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl test@u-vpnet\n"
 	if err := os.WriteFile(pubPath, []byte(validPub), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	missingKey := filepath.Join(tmp, "does-not-exist")
 	if _, err := runCLI(nil, "server", "bootstrap-key", "vps1",
+		"--pub-key", pubPath,
+		"--set-key-path", missingKey,
+		"--clear-password",
+	); err == nil || !strings.Contains(err.Error(), "not a readable local file") {
+		t.Fatalf("expected missing --set-key-path error, got: %v", err)
+	}
+	loaded, err = state.Load(stateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1, _ = loaded.FindServer("vps1")
+	if s1.SSH.Password != sshPass {
+		t.Fatal("stored ssh.password must remain intact when --set-key-path check fails")
+	}
+
+	// 4b. `server bootstrap-key vps1 --pub-key <file> --set-key-path <key> --clear-password`
+	bootOut, err := runCLI(nil, "server", "bootstrap-key", "vps1",
 		"--pub-key", pubPath,
 		"--set-key-path", srv.ClientKey,
 		"--clear-password",
-	); err != nil {
+	)
+	if err != nil {
 		t.Fatalf("server bootstrap-key: %v", err)
+	}
+	if !strings.Contains(bootOut, "Cleared stored ssh.password in network.json") {
+		t.Fatalf("expected Cleared stored ssh.password message, got:\n%s", bootOut)
 	}
 	if !sawAuthKeysInstall {
 		t.Fatal("expected authorized_keys install command to execute")
@@ -842,6 +864,20 @@ func TestCLISSHPasswordAndBootstrapKey(t *testing.T) {
 	s1, _ = loaded.FindServer("vps1")
 	if s1.SSH.Password != "" || s1.SSH.KeyPath != srv.ClientKey {
 		t.Fatalf("expected password cleared and key_path updated, got %+v", s1.SSH)
+	}
+
+	// 4c. Running --clear-password again when no password is stored must NOT claim it cleared one.
+	bootOut2, err := runCLI(func(prompt string) (string, error) {
+		return sshPass, nil
+	}, "--ask-pass", "server", "bootstrap-key", "vps1",
+		"--pub-key", pubPath,
+		"--clear-password",
+	)
+	if err != nil {
+		t.Fatalf("second server bootstrap-key: %v", err)
+	}
+	if strings.Contains(bootOut2, "Cleared stored ssh.password") {
+		t.Fatalf("must not claim password was cleared when none was stored:\n%s", bootOut2)
 	}
 
 	// 5. After clearing stored password, `--ask-pass` prompts and authenticates without saving password!

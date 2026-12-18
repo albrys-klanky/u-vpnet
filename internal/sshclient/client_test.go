@@ -2,13 +2,19 @@ package sshclient
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/subtle"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/albrys-klanky/u-vpnet/internal/state"
+	"golang.org/x/crypto/ssh"
 )
 
 func TestSSHClientConnectExecSudoAndSFTP(t *testing.T) {
@@ -462,4 +468,227 @@ func TestSSHClientRunSudoWithPasswordAndRoot(t *testing.T) {
 			t.Fatalf("expected root to run directly without sudo, got %q", gotCmd)
 		}
 	})
+}
+
+func TestSSHClientKeyboardInteractiveRefusesMultiAndEchoed(t *testing.T) {
+	const secret = "never-send-this-password"
+	cases := []struct {
+		name      string
+		questions []string
+		echos     []bool
+	}{
+		{
+			name:      "multi-question 2FA prompt",
+			questions: []string{"Password: ", "Verification code: "},
+			echos:     []bool{false, false},
+		},
+		{
+			name:      "echoed prompt",
+			questions: []string{"Username: "},
+			echos:     []bool{true},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hostSigner, err := ssh.NewSignerFromKey(hostPriv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fp := ssh.FingerprintSHA256(hostSigner.PublicKey())
+
+			var mu sync.Mutex
+			var leaked bool
+			srvCfg := &ssh.ServerConfig{
+				KeyboardInteractiveCallback: func(conn ssh.ConnMetadata, challenge ssh.KeyboardInteractiveChallenge) (*ssh.Permissions, error) {
+					answers, err := challenge(conn.User(), "", tc.questions, tc.echos)
+					if err != nil {
+						return nil, err
+					}
+					mu.Lock()
+					for _, a := range answers {
+						if strings.Contains(a, secret) {
+							leaked = true
+						}
+					}
+					mu.Unlock()
+					return nil, os.ErrPermission
+				},
+			}
+			srvCfg.AddHostKey(hostSigner)
+
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+
+			go func() {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				_, _, _, _ = ssh.NewServerConn(conn, srvCfg)
+			}()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, dialErr := Dial(ctx, "127.0.0.1", state.SSHConfig{
+				Port:               ln.Addr().(*net.TCPAddr).Port,
+				User:               "ubuntu",
+				Password:           secret,
+				HostKeyFingerprint: fp,
+			}, DialOptions{ServerID: "ki-strict"})
+			if dialErr == nil {
+				t.Fatalf("expected Dial to refuse %s", tc.name)
+			}
+			if !strings.Contains(dialErr.Error(), "refusing to send SSH password") {
+				t.Fatalf("expected explicit refusal error for %s, got: %v", tc.name, dialErr)
+			}
+			mu.Lock()
+			wasLeaked := leaked
+			mu.Unlock()
+			if wasLeaked {
+				t.Fatalf("SECURITY FAILURE: password was sent to %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestSSHClientProxyJumpDoesNotLeakGlobalPassword(t *testing.T) {
+	const bastionPass = "bastion-only-secret"
+	const targetPass = "target-global-secret"
+
+	_, jumpHostPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jumpSigner, err := ssh.NewSignerFromKey(jumpHostPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jumpFP := ssh.FingerprintSHA256(jumpSigner.PublicKey())
+
+	var mu sync.Mutex
+	var jumpPasswordsSeen []string
+	jumpCfg := &ssh.ServerConfig{
+		PasswordCallback: func(conn ssh.ConnMetadata, password []byte) (*ssh.Permissions, error) {
+			mu.Lock()
+			jumpPasswordsSeen = append(jumpPasswordsSeen, string(password))
+			mu.Unlock()
+			if subtle.ConstantTimeCompare(password, []byte(bastionPass)) == 1 {
+				return &ssh.Permissions{}, nil
+			}
+			return nil, os.ErrPermission
+		},
+	}
+	jumpCfg.AddHostKey(jumpSigner)
+
+	jumpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer jumpLn.Close()
+	jumpPort := jumpLn.Addr().(*net.TCPAddr).Port
+
+	go func() {
+		for {
+			conn, err := jumpLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				sconn, chans, reqs, err := ssh.NewServerConn(c, jumpCfg)
+				if err != nil {
+					return
+				}
+				defer sconn.Close()
+				go ssh.DiscardRequests(reqs)
+				ms := &MockServer{}
+				for newCh := range chans {
+					if newCh.ChannelType() == "direct-tcpip" {
+						go ms.handleDirectTCPIP(newCh)
+					} else {
+						_ = newCh.Reject(ssh.UnknownChannelType, "unsupported")
+					}
+				}
+			}(conn)
+		}
+	}()
+
+	tmpTarget := t.TempDir()
+	targetSrv, err := NewMockServerWithOptions(tmpTarget, func(cmd string) (string, string, int) {
+		return "target-ok\n", "", 0
+	}, MockServerOptions{
+		Password:         targetPass,
+		DisablePublicKey: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer targetSrv.Close()
+
+	netState := state.NewNetwork("jump-pass-isolation", state.EngineTypeUSingBox)
+	netState.Servers = []state.Server{
+		{
+			ID:   "bastion",
+			Host: "127.0.0.1",
+			SSH: state.SSHConfig{
+				Port:               jumpPort,
+				User:               "ubuntu",
+				HostKeyFingerprint: jumpFP,
+			},
+		},
+		{
+			ID:   "target",
+			Host: targetSrv.Host,
+			SSH: state.SSHConfig{
+				Port:               targetSrv.Port,
+				User:               "root",
+				HostKeyFingerprint: targetSrv.Fingerprint,
+				ProxyJump:          "bastion",
+			},
+		},
+	}
+
+	// Set only global UVPNET_SSH_PASSWORD; bastion must NEVER receive targetPass.
+	t.Setenv("UVPNET_SSH_PASSWORD", targetPass)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = Dial(ctx, targetSrv.Host, netState.Servers[1].SSH, DialOptions{
+		ServerID:     "target",
+		JumpResolver: NewJumpResolver(netState),
+	})
+	if err == nil {
+		t.Fatal("expected Dial to fail when bastion has no credentials")
+	}
+	mu.Lock()
+	for _, seen := range jumpPasswordsSeen {
+		if seen == targetPass {
+			mu.Unlock()
+			t.Fatalf("SECURITY FAILURE: global UVPNET_SSH_PASSWORD leaked to proxy_jump bastion")
+		}
+	}
+	mu.Unlock()
+
+	// Setting per-server UVPNET_SSH_PASSWORD_BASTION succeeds while target uses global UVPNET_SSH_PASSWORD.
+	t.Setenv("UVPNET_SSH_PASSWORD_BASTION", bastionPass)
+	cli, err := Dial(ctx, targetSrv.Host, netState.Servers[1].SSH, DialOptions{
+		ServerID:     "target",
+		JumpResolver: NewJumpResolver(netState),
+	})
+	if err != nil {
+		t.Fatalf("expected Dial via bastion with per-server env to succeed: %v", err)
+	}
+	defer cli.Close()
+	res, err := cli.Run(ctx, "echo ok")
+	if err != nil || strings.TrimSpace(res.Stdout) != "target-ok" {
+		t.Fatalf("unexpected Run result: res=%+v err=%v", res, err)
+	}
 }

@@ -183,15 +183,34 @@ func (r *Uint16Range) UnmarshalJSON(data []byte) error {
 	}
 	var s string
 	if err := json.Unmarshal(data, &s); err == nil {
-		s = trimSpaceASCII(s)
-		if s == "" || s == "0" {
-			*r = ""
-			return nil
-		}
+		s = normalizeUint16RangeString(s)
 		*r = Uint16Range(s)
 		return nil
 	}
 	return fmt.Errorf("invalid uint16 range field: %s", string(data))
+}
+
+func normalizeUint16RangeString(s string) string {
+	s = trimSpaceASCII(s)
+	if s == "" || s == "0" {
+		return ""
+	}
+	dash := -1
+	for i := 0; i < len(s); i++ {
+		if s[i] == '-' {
+			dash = i
+			break
+		}
+	}
+	if dash >= 0 {
+		lo := trimSpaceASCII(s[:dash])
+		hi := trimSpaceASCII(s[dash+1:])
+		if lo == "0" && hi == "0" {
+			return ""
+		}
+		return lo + "-" + hi
+	}
+	return s
 }
 
 func trimSpaceASCII(s string) string {

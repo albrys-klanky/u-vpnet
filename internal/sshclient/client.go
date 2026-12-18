@@ -106,8 +106,10 @@ func resolveSSHPassword(serverID, user, host string, cfg state.SSHConfig, opts D
 			return v, nil
 		}
 	}
-	if v := os.Getenv("UVPNET_SSH_PASSWORD"); v != "" {
-		return v, nil
+	if isTargetHop {
+		if v := os.Getenv("UVPNET_SSH_PASSWORD"); v != "" {
+			return v, nil
+		}
 	}
 	if cfg.Password != "" {
 		return cfg.Password, nil
@@ -399,11 +401,13 @@ func buildAuthMethods(keyPath, password string) ([]ssh.AuthMethod, net.Conn, err
 		methods = append(methods,
 			ssh.Password(pw),
 			ssh.KeyboardInteractive(func(user, instruction string, questions []string, echos []bool) ([]string, error) {
-				answers := make([]string, len(questions))
-				for i := range questions {
-					answers[i] = pw
+				if len(questions) == 0 {
+					return []string{}, nil
 				}
-				return answers, nil
+				if len(questions) != 1 || len(echos) != 1 || echos[0] {
+					return nil, errors.New("refusing to send SSH password to multi-question or echoed keyboard-interactive prompt")
+				}
+				return []string{pw}, nil
 			}),
 		)
 	}

@@ -413,6 +413,25 @@ func TestKeepaliveRangeAndLegacyJSONCompatibility(t *testing.T) {
 		t.Fatalf("expected \"25-35\", got %q", obRange.PersistentKeepalive)
 	}
 
+	for _, tc := range []struct {
+		raw  string
+		want state.Uint16Range
+	}{
+		{`{"persistent_keepalive": 0}`, ""},
+		{`{"persistent_keepalive": "0"}`, ""},
+		{`{"persistent_keepalive": "0-0"}`, ""},
+		{`{"persistent_keepalive": "0 - 0"}`, ""},
+		{`{"persistent_keepalive": "25 - 35"}`, "25-35"},
+	} {
+		var tmp state.Outbound
+		if err := json.Unmarshal([]byte(tc.raw), &tmp); err != nil {
+			t.Fatalf("unmarshal %s: %v", tc.raw, err)
+		}
+		if tmp.PersistentKeepalive != tc.want {
+			t.Fatalf("unmarshal %s: got %q, want %q", tc.raw, tmp.PersistentKeepalive, tc.want)
+		}
+	}
+
 	// 2. Compiler emits single value as JSON number and range as JSON string (matching u-sing-box AWGUint16Range).
 	net := buildAcceptanceNetwork(t)
 	net.Servers[0].Outbounds[2].Peer.PersistentKeepalive = "25-35" // ru-warp

@@ -111,6 +111,9 @@ touch "$HOME/.ssh/authorized_keys"
 chmod 600 "$HOME/.ssh/authorized_keys"
 KEY=%s
 if ! grep -qxF -- "$KEY" "$HOME/.ssh/authorized_keys"; then
+  if [ -s "$HOME/.ssh/authorized_keys" ] && [ -n "$(tail -c1 "$HOME/.ssh/authorized_keys")" ]; then
+    printf '\n' >> "$HOME/.ssh/authorized_keys"
+  fi
   printf '%%s\n' "$KEY" >> "$HOME/.ssh/authorized_keys"
 fi`, sshclient.ShellQuote(line))
 

@@ -359,3 +359,30 @@ func TestRenderClientConfDualStackAndKeepaliveRange(t *testing.T) {
 		t.Fatalf("expected PersistentKeepalive = 25-35, got:\n%s", conf)
 	}
 }
+
+func TestParseConfNormalizesKeepaliveSpacingAndZeroRange(t *testing.T) {
+	priv, _, _ := crypto.GenerateKeyPair()
+	_, peerPub, _ := crypto.GenerateKeyPair()
+
+	for _, tc := range []struct {
+		raw  string
+		want state.Uint16Range
+	}{
+		{"25 - 35", "25-35"},
+		{" 25-35 ", "25-35"},
+		{"0-0", ""},
+		{"0 - 0", ""},
+		{"0", ""},
+	} {
+		t.Run(tc.raw, func(t *testing.T) {
+			conf := "[Interface]\nPrivateKey = " + priv + "\nAddress = 10.0.0.2/32\n\n[Peer]\nPublicKey = " + peerPub + "\nEndpoint = 198.51.100.1:51820\nAllowedIPs = 0.0.0.0/0\nPersistentKeepalive = " + tc.raw + "\n"
+			parsed, err := ParseConf(conf)
+			if err != nil {
+				t.Fatalf("ParseConf(%q): %v", tc.raw, err)
+			}
+			if parsed.PersistentKeepalive != tc.want {
+				t.Fatalf("ParseConf(%q) PersistentKeepalive = %q, want %q", tc.raw, parsed.PersistentKeepalive, tc.want)
+			}
+		})
+	}
+}

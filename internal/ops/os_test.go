@@ -307,7 +307,7 @@ func TestBootstrapSSHKey(t *testing.T) {
 	if !strings.HasPrefix(fp, "SHA256:") {
 		t.Fatalf("expected SHA256: fingerprint return value, got %q", fp)
 	}
-	if !strings.Contains(ranCmd, "authorized_keys") || !strings.Contains(ranCmd, "chmod 700") || !strings.Contains(ranCmd, "chmod 600") {
-		t.Fatalf("expected secure authorized_keys installation script, got: %s", ranCmd)
+	if !strings.Contains(ranCmd, "authorized_keys") || !strings.Contains(ranCmd, "chmod 700") || !strings.Contains(ranCmd, "chmod 600") || !strings.Contains(ranCmd, "tail -c1") {
+		t.Fatalf("expected secure authorized_keys installation script with trailing-newline guard, got: %s", ranCmd)
 	}
 }
