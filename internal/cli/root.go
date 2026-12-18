@@ -18,12 +18,14 @@ import (
 	"github.com/albrys-klanky/u-vpnet/internal/state"
 	"github.com/albrys-klanky/u-vpnet/internal/validator"
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 )
 
 type App struct {
 	StatePath   string
 	JSONOutput  bool
 	ShowSecrets bool
+	AskPass     bool
 
 	Version string
 	Commit  string
@@ -33,13 +35,16 @@ type App struct {
 
 	// Optional hooks for tests to override SSH dialing, reboot timings, remote proxy paths, or WARP API base URL.
 	DialServerFunc          func(ctx context.Context, net *state.Network, srv *state.Server) (sshclient.Runner, error)
+	ReadPasswordFunc        func(prompt string) (string, error)
 	RebootOptsOverride      *ops.RebootOptions
 	ProxyPathsOverride      *ops.ProxyPaths
 	HealthcheckWaitOverride time.Duration
 	WARPAPIBaseURL          string
 	Passphrase              string
+	SSHPassword             string
 
 	stateWasEncrypted bool
+	sshPassCache      map[string]string
 
 	Out io.Writer
 	Err io.Writer
@@ -64,13 +69,67 @@ func (a *App) compiler() *usingbox.Compiler {
 	return a.Compiler
 }
 
+func (a *App) promptSSHPassword(serverID, user, host string) (string, error) {
+	if a.sshPassCache != nil {
+		if cached, ok := a.sshPassCache[serverID]; ok {
+			return cached, nil
+		}
+	}
+	if a.SSHPassword != "" {
+		return a.SSHPassword, nil
+	}
+	prompt := fmt.Sprintf("SSH password for %s (%s@%s): ", serverID, user, host)
+	var pw string
+	if a.ReadPasswordFunc != nil {
+		var err error
+		pw, err = a.ReadPasswordFunc(prompt)
+		if err != nil {
+			return "", err
+		}
+	} else {
+		fd := int(os.Stdin.Fd())
+		if !term.IsTerminal(fd) {
+			return "", errors.New("--ask-pass requires an interactive TTY (or set UVPNET_SSH_PASSWORD / ssh.password)")
+		}
+		fmt.Fprint(a.Err, prompt)
+		raw, err := term.ReadPassword(fd)
+		fmt.Fprintln(a.Err)
+		if err != nil {
+			return "", fmt.Errorf("read SSH password: %w", err)
+		}
+		defer zeroSecretBytes(raw)
+		pw = string(raw)
+	}
+	if pw == "" {
+		return "", errors.New("SSH password cannot be empty")
+	}
+	if a.sshPassCache == nil {
+		a.sshPassCache = make(map[string]string)
+	}
+	a.sshPassCache[serverID] = pw
+	return pw, nil
+}
+
 func (a *App) dialServer(ctx context.Context, net *state.Network, srv *state.Server) (sshclient.Runner, error) {
 	if a.DialServerFunc != nil {
 		return a.DialServerFunc(ctx, net, srv)
 	}
-	return sshclient.Dial(ctx, srv.Host, srv.SSH, sshclient.DialOptions{
+	dialOpts := sshclient.DialOptions{
+		ServerID:     srv.ID,
+		Password:     a.SSHPassword,
 		JumpResolver: sshclient.NewJumpResolver(net),
-	})
+	}
+	if a.AskPass {
+		pass, err := a.promptSSHPassword(srv.ID, srv.SSH.User, srv.Host)
+		if err != nil {
+			return nil, err
+		}
+		dialOpts.Password = pass
+		dialOpts.PasswordResolver = func(serverID, user, host string, _ state.SSHConfig) (string, error) {
+			return a.promptSSHPassword(serverID, user, host)
+		}
+	}
+	return sshclient.Dial(ctx, srv.Host, srv.SSH, dialOpts)
 }
 
 func (a *App) NewRootCmd() *cobra.Command {
@@ -88,6 +147,7 @@ func (a *App) NewRootCmd() *cobra.Command {
 	pf.StringVar(&a.StatePath, "state", "network.json", "Path to network.json state file")
 	pf.BoolVar(&a.JSONOutput, "json", false, "Emit machine-readable JSON output")
 	pf.BoolVar(&a.ShowSecrets, "show-secrets", false, "Show private keys and secrets in stdout/diff (redacted by default)")
+	pf.BoolVar(&a.AskPass, "ask-pass", false, "Prompt interactively for SSH password (no echo)")
 
 	root.AddCommand(
 		a.newInitCmd(),

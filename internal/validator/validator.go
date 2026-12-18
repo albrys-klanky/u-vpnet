@@ -16,7 +16,54 @@ type Severity string
 const (
 	SeverityError   Severity = "error"
 	SeverityWarning Severity = "warning"
+
+	// WireGuard / u-wireguard-go packet size constants matching u-sing-box
+	// transport/awg/endpoint.go:171-192 (device/constants.go & device/noise-protocol.go).
+	wgMaxMessageSize             = (1 << 16) - 1 // 65535 (device.MaxSegmentSize)
+	wgEncapsulatingTransportSize = 8             // device.MessageEncapsulatingTransportSize
+	wgMessageInitiationSize      = 148           // device.MessageInitiationSize
+	wgMessageResponseSize        = 92            // device.MessageResponseSize
+	wgMessageCookieReplySize     = 64            // device.MessageCookieReplySize
+
+	MaxAWGS1   = wgMaxMessageSize - wgEncapsulatingTransportSize - wgMessageInitiationSize  // 65379
+	MaxAWGS2   = wgMaxMessageSize - wgEncapsulatingTransportSize - wgMessageResponseSize    // 65435
+	MaxAWGS3   = wgMaxMessageSize - wgEncapsulatingTransportSize - wgMessageCookieReplySize // 65463
+	MaxAWGS4   = 1280                                                                       // transport packet padding cap
+	MaxAWGJmax = wgMaxMessageSize - wgEncapsulatingTransportSize                            // 65527
+
+	// WireGuardBaseOverhead is the IPv4 + UDP + WireGuard transport overhead per tunnel hop (20 + 8 + 32).
+	WireGuardBaseOverhead = 60
+	// MinSupportedMTU is the RFC 791 IPv4 minimum MTU, allowing deep 3-4 hop AWG chains.
+	MinSupportedMTU = 576
 )
+
+// AWGTransportExtra returns the per-data-packet byte overhead added by AWG 3.1
+// (S4 transport prefix + upper bound of ContentPaddingAddition).
+func AWGTransportExtra(mode state.ObfuscationMode, srvCfg *state.AWGServerConfig, cliCfg *state.AWGClientConfig, cliDefaults *state.AWGClientDefaults) int {
+	extra := 0
+	if mode == state.ObfuscationAWG31 && srvCfg != nil && srvCfg.S4 > 0 {
+		extra += srvCfg.S4
+	}
+	cpa := ""
+	if cliCfg != nil && strings.TrimSpace(cliCfg.ContentPaddingAddition) != "" {
+		cpa = cliCfg.ContentPaddingAddition
+	} else if mode == state.ObfuscationAWG31 && cliDefaults != nil && strings.TrimSpace(cliDefaults.ContentPaddingAddition) != "" {
+		cpa = cliDefaults.ContentPaddingAddition
+	} else if mode == state.ObfuscationAWG31 && srvCfg != nil && srvCfg.ClientDefaults != nil && strings.TrimSpace(srvCfg.ClientDefaults.ContentPaddingAddition) != "" {
+		cpa = srvCfg.ClientDefaults.ContentPaddingAddition
+	}
+	if cpa != "" {
+		if _, hi, err := ParseUint16RangeBounds(cpa, false); err == nil {
+			extra += int(hi)
+		}
+	}
+	return extra
+}
+
+// AWGHopOverhead returns the total per-hop encapsulation overhead in bytes (WireGuard base + AWG S4 + CPA max).
+func AWGHopOverhead(mode state.ObfuscationMode, srvCfg *state.AWGServerConfig, cliCfg *state.AWGClientConfig, cliDefaults *state.AWGClientDefaults) int {
+	return WireGuardBaseOverhead + AWGTransportExtra(mode, srvCfg, cliCfg, cliDefaults)
+}
 
 type Issue struct {
 	Severity Severity `json:"severity"`
@@ -215,6 +262,7 @@ func Validate(net *state.Network) *Result {
 			path   string
 		}
 		var inboundSubnets []inboundSubnetEntry
+		var inboundSubnetsV6 []inboundSubnetEntry
 
 		// Inbounds.
 		for ii := range srv.Inbounds {
@@ -268,8 +316,46 @@ func Validate(net *state.Network) *Result {
 				inboundUsedIPs[key][addrPrefix.Addr()] = iPath
 			}
 
-			if inb.MTU < 1000 || inb.MTU > 1500 {
-				res.addError(iPath+".mtu", "mtu %d out of supported range 1000..1500", inb.MTU)
+			// Optional dual-stack IPv6 subnet & address.
+			if strings.TrimSpace(inb.SubnetV6) != "" {
+				subnetV6, err := netip.ParsePrefix(inb.SubnetV6)
+				if err != nil || !subnetV6.Addr().Is6() || subnetV6.Addr().Is4In6() {
+					res.addError(iPath+".subnet_v6", "subnet_v6 %q must be a valid IPv6 CIDR", inb.SubnetV6)
+				} else if subnetV6.Bits() > 126 {
+					res.addError(iPath+".subnet_v6", "subnet_v6 %q is too small (must be /126 or larger)", inb.SubnetV6)
+				} else {
+					for _, prev := range inboundSubnetsV6 {
+						if subnetV6.Overlaps(prev.prefix) {
+							res.addError(iPath+".subnet_v6", "subnet_v6 %s overlaps with %s (%s)", inb.SubnetV6, prev.path, prev.prefix.String())
+						}
+					}
+					inboundSubnetsV6 = append(inboundSubnetsV6, inboundSubnetEntry{prefix: subnetV6, path: iPath})
+				}
+				if strings.TrimSpace(inb.AddressV6) == "" {
+					res.addError(iPath+".address_v6", "address_v6 is required when subnet_v6 is set")
+				} else {
+					addrV6, err := netip.ParsePrefix(inb.AddressV6)
+					if err != nil || !addrV6.Addr().Is6() || addrV6.Addr().Is4In6() {
+						res.addError(iPath+".address_v6", "address_v6 %q must be a valid IPv6 CIDR", inb.AddressV6)
+					} else if subnetV6.IsValid() && subnetV6.Addr().Is6() && !subnetV6.Addr().Is4In6() {
+						if !subnetV6.Contains(addrV6.Addr()) {
+							res.addError(iPath+".address_v6", "address_v6 %s is outside subnet_v6 %s", inb.AddressV6, inb.SubnetV6)
+						} else if addrV6.Addr() == subnetV6.Masked().Addr() {
+							res.addError(iPath+".address_v6", "address_v6 %s is the subnet router anycast address of %s", inb.AddressV6, inb.SubnetV6)
+						}
+						key := srv.ID + "/" + inb.ID
+						if inboundUsedIPs[key] == nil {
+							inboundUsedIPs[key] = make(map[netip.Addr]string)
+						}
+						inboundUsedIPs[key][addrV6.Addr()] = iPath
+					}
+				}
+			} else if strings.TrimSpace(inb.AddressV6) != "" {
+				res.addError(iPath+".address_v6", "address_v6 requires subnet_v6 to be configured")
+			}
+
+			if inb.MTU < MinSupportedMTU || inb.MTU > 1500 {
+				res.addError(iPath+".mtu", "mtu %d out of supported range %d..1500", inb.MTU, MinSupportedMTU)
 			}
 
 			recordPrivKey(iPath, inb.PrivateKey, inb.PublicKey)
@@ -309,8 +395,12 @@ func Validate(net *state.Network) *Result {
 			}
 			outboundByID[ob.ID] = ob
 
-			if ob.MTU < 1000 || ob.MTU > 1500 {
-				res.addError(oPath+".mtu", "mtu %d out of supported range 1000..1500", ob.MTU)
+			if ob.MTU < MinSupportedMTU || ob.MTU > 1500 {
+				res.addError(oPath+".mtu", "mtu %d out of supported range %d..1500", ob.MTU, MinSupportedMTU)
+			}
+
+			if err := ValidateUint16Range(string(ob.PersistentKeepalive), false); err != nil {
+				res.addError(oPath+".persistent_keepalive", "invalid persistent_keepalive: %v", err)
 			}
 
 			recordPrivKey(oPath, ob.PrivateKey, ob.PublicKey)
@@ -383,6 +473,21 @@ func Validate(net *state.Network) *Result {
 			}
 			if ob.MTU >= parent.MTU {
 				res.addError(oPath+".mtu", "cascade MTU violation: outbound MTU %d must be strictly less than parent detour %q MTU %d", ob.MTU, parent.ID, parent.MTU)
+			} else {
+				var srvAWG *state.AWGServerConfig
+				if ob.Kind == state.OutboundKindServerLink {
+					if tSrv, _ := net.FindServer(ob.TargetServerID); tSrv != nil {
+						if tInb, _ := tSrv.FindInbound(ob.TargetInboundID); tInb != nil {
+							srvAWG = tInb.AWG
+						}
+					}
+				} else {
+					srvAWG = ob.AWGServer
+				}
+				overhead := AWGHopOverhead(ob.ObfuscationMode, srvAWG, ob.AWGClient, nil)
+				if headroom := parent.MTU - ob.MTU; headroom < overhead {
+					res.addWarning(oPath+".mtu", "outbound MTU %d leaves only %d bytes below parent detour %q MTU %d (recommended >= %d bytes for WireGuard/AWG overhead)", ob.MTU, headroom, parent.ID, parent.MTU, overhead)
+				}
 			}
 		}
 		detectDetourCycles(res, sPath, outboundByID)
@@ -473,7 +578,7 @@ func Validate(net *state.Network) *Result {
 				res.addError(oPath+".mtu", "server_link MTU %d exceeds target inbound %s/%s MTU %d", ob.MTU, targetSrv.ID, targetInb.ID, targetInb.MTU)
 			}
 
-			// Validate link /32 address is inside target inbound subnet, not network/broadcast, and unique.
+			// Validate link /32 (and optional IPv6 /128) addresses are inside target inbound subnets and unique.
 			targetSubnet, err := netip.ParsePrefix(targetInb.Subnet)
 			if err == nil && len(ob.Address) > 0 {
 				linkAddr, err := netip.ParsePrefix(ob.Address[0])
@@ -493,6 +598,33 @@ func Validate(net *state.Network) *Result {
 							res.addError(oPath+".address[0]", "IP %s already assigned to %s on %s", linkAddr.Addr(), prev, key)
 						} else {
 							inboundUsedIPs[key][linkAddr.Addr()] = oPath
+						}
+					}
+				}
+				if len(ob.Address) > 2 {
+					res.addError(oPath+".address", "server_link supports at most 2 addresses (IPv4 /32 and optional IPv6 /128), got %d", len(ob.Address))
+				}
+				if len(ob.Address) > 1 {
+					if strings.TrimSpace(targetInb.SubnetV6) == "" {
+						res.addError(oPath+".address[1]", "extra server_link address %q requires target inbound %s/%s to configure subnet_v6", ob.Address[1], targetSrv.ID, targetInb.ID)
+					} else if targetSubnetV6, err6 := netip.ParsePrefix(targetInb.SubnetV6); err6 == nil && targetSubnetV6.Addr().Is6() && !targetSubnetV6.Addr().Is4In6() {
+						linkAddr6, errA := netip.ParsePrefix(ob.Address[1])
+						if errA != nil || !linkAddr6.Addr().Is6() || linkAddr6.Addr().Is4In6() || linkAddr6.Bits() != 128 {
+							res.addError(oPath+".address[1]", "server_link IPv6 address %q must be a valid IPv6 /128", ob.Address[1])
+						} else if !targetSubnetV6.Contains(linkAddr6.Addr()) {
+							res.addError(oPath+".address[1]", "server_link IPv6 address %s is outside target inbound subnet_v6 %s", ob.Address[1], targetInb.SubnetV6)
+						} else if linkAddr6.Addr() == targetSubnetV6.Masked().Addr() {
+							res.addError(oPath+".address[1]", "server_link IPv6 address %s is the subnet router anycast address of %s", ob.Address[1], targetInb.SubnetV6)
+						} else {
+							key := targetSrv.ID + "/" + targetInb.ID
+							if inboundUsedIPs[key] == nil {
+								inboundUsedIPs[key] = make(map[netip.Addr]string)
+							}
+							if prev, taken := inboundUsedIPs[key][linkAddr6.Addr()]; taken {
+								res.addError(oPath+".address[1]", "IPv6 %s already assigned to %s on %s", linkAddr6.Addr(), prev, key)
+							} else {
+								inboundUsedIPs[key][linkAddr6.Addr()] = oPath
+							}
 						}
 					}
 				}
@@ -519,8 +651,8 @@ func Validate(net *state.Network) *Result {
 		if strings.TrimSpace(cl.User) == "" {
 			res.addError(cPath+".user", "client user must not be empty")
 		}
-		if cl.MTU < 1000 || cl.MTU > 1500 {
-			res.addError(cPath+".mtu", "mtu %d out of supported range 1000..1500", cl.MTU)
+		if cl.MTU < MinSupportedMTU || cl.MTU > 1500 {
+			res.addError(cPath+".mtu", "mtu %d out of supported range %d..1500", cl.MTU, MinSupportedMTU)
 		}
 
 		recordPrivKey(cPath, cl.PrivateKey, cl.PublicKey)
@@ -561,6 +693,35 @@ func Validate(net *state.Network) *Result {
 				res.addError(cPath+".address", "IP %s already assigned to %s on %s", addr.Addr(), prev, key)
 			} else {
 				inboundUsedIPs[key][addr.Addr()] = cPath
+			}
+		}
+
+		// Optional dual-stack client IPv6 /128 address inside inbound subnet_v6.
+		if strings.TrimSpace(cl.AddressV6) != "" {
+			if strings.TrimSpace(inb.SubnetV6) == "" {
+				res.addError(cPath+".address_v6", "client address_v6 %q requires inbound %s/%s to configure subnet_v6", cl.AddressV6, srv.ID, inb.ID)
+			} else {
+				addr6, err := netip.ParsePrefix(cl.AddressV6)
+				if err != nil || !addr6.Addr().Is6() || addr6.Addr().Is4In6() || addr6.Bits() != 128 {
+					res.addError(cPath+".address_v6", "client address_v6 %q must be a valid IPv6 /128 CIDR", cl.AddressV6)
+				} else {
+					if subnet6, err := netip.ParsePrefix(inb.SubnetV6); err == nil && subnet6.Addr().Is6() && !subnet6.Addr().Is4In6() {
+						if !subnet6.Contains(addr6.Addr()) {
+							res.addError(cPath+".address_v6", "client address_v6 %s is outside inbound subnet_v6 %s", cl.AddressV6, inb.SubnetV6)
+						} else if addr6.Addr() == subnet6.Masked().Addr() {
+							res.addError(cPath+".address_v6", "client address_v6 %s is the subnet router anycast address of %s", cl.AddressV6, inb.SubnetV6)
+						}
+					}
+					key := srv.ID + "/" + inb.ID
+					if inboundUsedIPs[key] == nil {
+						inboundUsedIPs[key] = make(map[netip.Addr]string)
+					}
+					if prev, taken := inboundUsedIPs[key][addr6.Addr()]; taken {
+						res.addError(cPath+".address_v6", "IPv6 %s already assigned to %s on %s", addr6.Addr(), prev, key)
+					} else {
+						inboundUsedIPs[key][addr6.Addr()] = cPath
+					}
+				}
 			}
 		}
 
@@ -620,8 +781,17 @@ func validateAWGServerConfig(res *Result, path string, cfg *state.AWGServerConfi
 	if cfg.S1 < 0 || cfg.S2 < 0 || cfg.S3 < 0 || cfg.S4 < 0 {
 		res.addError(path, "S1..S4 must be non-negative")
 	}
-	if cfg.S1 > 1000 || cfg.S2 > 1000 || cfg.S3 > 1000 || cfg.S4 > 1000 {
-		res.addError(path, "S1..S4 must not exceed 1000")
+	if cfg.S1 > MaxAWGS1 {
+		res.addError(path+".s1", "s1 (%d) exceeds u-sing-box initiation packet limit %d", cfg.S1, MaxAWGS1)
+	}
+	if cfg.S2 > MaxAWGS2 {
+		res.addError(path+".s2", "s2 (%d) exceeds u-sing-box response packet limit %d", cfg.S2, MaxAWGS2)
+	}
+	if cfg.S3 > MaxAWGS3 {
+		res.addError(path+".s3", "s3 (%d) exceeds u-sing-box cookie reply packet limit %d", cfg.S3, MaxAWGS3)
+	}
+	if cfg.S4 > MaxAWGS4 {
+		res.addError(path+".s4", "s4 (%d) exceeds transport packet padding limit %d", cfg.S4, MaxAWGS4)
 	}
 
 	if cfg.HeaderProtectionKey != "" {
@@ -672,6 +842,9 @@ func validateAWGServerConfig(res *Result, path string, cfg *state.AWGServerConfi
 	}
 
 	if cfg.ClientDefaults != nil {
+		if err := ValidateUint16Range(string(cfg.ClientDefaults.PersistentKeepalive), false); err != nil {
+			res.addError(path+".client_defaults.persistent_keepalive", "invalid persistent_keepalive: %v", err)
+		}
 		validateAWGClientConfig(res, path+".client_defaults", &state.AWGClientConfig{
 			Jc:                     cfg.ClientDefaults.Jc,
 			Jmin:                   cfg.ClientDefaults.Jmin,
@@ -704,8 +877,8 @@ func validateAWGClientConfig(res *Result, path string, cfg *state.AWGClientConfi
 	if cfg.Jc > 0 && cfg.Jmax == 0 {
 		res.addError(path+".jmax", "jmax must be > 0 when jc > 0")
 	}
-	if cfg.Jmax > 1000 {
-		res.addError(path+".jmax", "jmax (%d) exceeds safe upper bound 1000", cfg.Jmax)
+	if cfg.Jmax > MaxAWGJmax {
+		res.addError(path+".jmax", "jmax (%d) exceeds u-sing-box packet limit %d", cfg.Jmax, MaxAWGJmax)
 	}
 
 	cps := []struct {
@@ -769,6 +942,9 @@ func validateExternalOutbound(res *Result, path string, ob *state.Outbound, warp
 		if _, err := netip.ParsePrefix(aip); err != nil {
 			res.addError(fmt.Sprintf("%s.peer.allowed_ips[%d]", path, i), "invalid CIDR %q: %v", aip, err)
 		}
+	}
+	if err := ValidateUint16Range(string(ob.Peer.PersistentKeepalive), false); err != nil {
+		res.addError(path+".peer.persistent_keepalive", "invalid persistent_keepalive: %v", err)
 	}
 
 	hasWireMutation := ob.ObfuscationMode == state.ObfuscationAWG31 || ob.AWGServer != nil

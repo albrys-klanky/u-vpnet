@@ -165,6 +165,7 @@ func TestZeroSecretLeakageAcrossAllCommands(t *testing.T) {
 	const sentinelWARPAccount = "aaaa1111-2222-3333-4444-555566667777"
 	const sentinelWARPToken = "tok-super-secret-warp-token-987654321"
 	const sentinelPassphrase = "super-secret-state-passphrase-xyz"
+	const sentinelSSHPassword = "super-secret-ssh-password-777"
 
 	netState := state.NewNetwork("leak-audit", state.EngineTypeUSingBox)
 	netState.Servers = []state.Server{
@@ -176,6 +177,7 @@ func TestZeroSecretLeakageAcrossAllCommands(t *testing.T) {
 				Port:               srv.Port,
 				User:               "ubuntu",
 				KeyPath:            srv.ClientKey,
+				Password:           sentinelSSHPassword,
 				HostKeyFingerprint: srv.Fingerprint,
 			},
 			Inbounds: []state.Inbound{
@@ -261,6 +263,7 @@ func TestZeroSecretLeakageAcrossAllCommands(t *testing.T) {
 		"client.pre_shared_key":         clPSK,
 		"remote.private_key":            oldRemotePriv,
 		"state.passphrase":              sentinelPassphrase,
+		"ssh.password":                  sentinelSSHPassword,
 	}
 
 	assertNoLeaks := func(label, stdout, stderr string, err error) {
@@ -730,5 +733,158 @@ func TestValidatorRejectsDangerousInputs(t *testing.T) {
 	}
 	if got, err := safeClientConfPath("/tmp/out", "alice-default_1.0"); err != nil || filepath.Base(got) != "alice-default_1.0.conf" {
 		t.Fatalf("expected safeClientConfPath to accept valid id, got path=%q err=%v", got, err)
+	}
+}
+
+func TestCLISSHPasswordAndBootstrapKey(t *testing.T) {
+	tmp := t.TempDir()
+	stateFile := filepath.Join(tmp, "network.json")
+	const sshPass = "vps-initial-password-999"
+
+	var sawAuthKeysInstall bool
+	srv, err := sshclient.NewMockServerWithOptions(tmp, func(cmd string) (string, string, int) {
+		c := sshclient.StripSudoWrapper(cmd)
+		switch {
+		case strings.Contains(c, "authorized_keys"):
+			sawAuthKeysInstall = true
+			return "ADDED\n", "", 0
+		case strings.Contains(c, "OS_PRETTY=") && strings.Contains(c, "SERVICE="):
+			return "OS_PRETTY=Ubuntu 24.04.2 LTS\nKERNEL=6.8.0\nARCH=x86_64\nUPTIME=up 1h\nLOAD=0.01\nMEM=100Mi/1Gi\nDISK=1G/10G\nSERVICE=active\nREBOOT=no\n", "", 0
+		default:
+			return "ok\n", "", 0
+		}
+	}, sshclient.MockServerOptions{
+		Password:         sshPass,
+		DisablePublicKey: true,
+	})
+	if err != nil {
+		t.Fatalf("NewMockServerWithOptions: %v", err)
+	}
+	defer srv.Close()
+
+	runCLI := func(readPass func(string) (string, error), args ...string) (string, error) {
+		var out, errBuf bytes.Buffer
+		app := NewApp("test", "ssh-pass")
+		app.Out = &out
+		app.Err = &errBuf
+		app.ReadPasswordFunc = readPass
+		cmd := app.NewRootCmd()
+		cmd.SetArgs(append([]string{"--state", stateFile}, args...))
+		err := cmd.Execute()
+		// Password must NEVER appear in stdout/stderr!
+		if strings.Contains(out.String(), sshPass) || strings.Contains(errBuf.String(), sshPass) {
+			t.Fatalf("SECURITY FAILURE: SSH password leaked in CLI output for %v", args)
+		}
+		return out.String(), err
+	}
+
+	if _, err := runCLI(nil, "init", "--name", "ssh-pass-test"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. `server add --save-password` prompts via ReadPasswordFunc and saves ssh.password into network.json.
+	if _, err := runCLI(func(prompt string) (string, error) {
+		return sshPass, nil
+	}, "server", "add", "vps1",
+		"--host", srv.Host,
+		"--port", strconv.Itoa(srv.Port),
+		"--user", "root",
+		"--fingerprint", srv.Fingerprint,
+		"--save-password",
+	); err != nil {
+		t.Fatalf("server add --save-password: %v", err)
+	}
+
+	loaded, err := state.Load(stateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1, _ := loaded.FindServer("vps1")
+	if s1 == nil || s1.SSH.Password != sshPass {
+		t.Fatalf("expected ssh.password to be saved in state, got %+v", s1)
+	}
+
+	// 2. `server list --json` MUST redact ssh.password!
+	listJSON, err := runCLI(nil, "server", "list", "--json")
+	if err != nil {
+		t.Fatalf("server list --json: %v", err)
+	}
+	if strings.Contains(listJSON, sshPass) || !strings.Contains(listJSON, `"<redacted>"`) {
+		t.Fatalf("expected redacted password in server list --json, got:\n%s", listJSON)
+	}
+
+	// 3. `server status vps1` connects automatically using stored ssh.password.
+	statusOut, err := runCLI(nil, "server", "status", "vps1")
+	if err != nil || !strings.Contains(statusOut, "Ubuntu 24.04.2 LTS") {
+		t.Fatalf("server status with stored password failed: err=%v out=%s", err, statusOut)
+	}
+
+	// 4a. Refusing to clear stored password if --set-key-path does not exist locally.
+	pubPath := filepath.Join(tmp, "id_ed25519.pub")
+	const validPub = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl test@u-vpnet\n"
+	if err := os.WriteFile(pubPath, []byte(validPub), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	missingKey := filepath.Join(tmp, "does-not-exist")
+	if _, err := runCLI(nil, "server", "bootstrap-key", "vps1",
+		"--pub-key", pubPath,
+		"--set-key-path", missingKey,
+		"--clear-password",
+	); err == nil || !strings.Contains(err.Error(), "not a readable local file") {
+		t.Fatalf("expected missing --set-key-path error, got: %v", err)
+	}
+	loaded, err = state.Load(stateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1, _ = loaded.FindServer("vps1")
+	if s1.SSH.Password != sshPass {
+		t.Fatal("stored ssh.password must remain intact when --set-key-path check fails")
+	}
+
+	// 4b. `server bootstrap-key vps1 --pub-key <file> --set-key-path <key> --clear-password`
+	bootOut, err := runCLI(nil, "server", "bootstrap-key", "vps1",
+		"--pub-key", pubPath,
+		"--set-key-path", srv.ClientKey,
+		"--clear-password",
+	)
+	if err != nil {
+		t.Fatalf("server bootstrap-key: %v", err)
+	}
+	if !strings.Contains(bootOut, "Cleared stored ssh.password in network.json") {
+		t.Fatalf("expected Cleared stored ssh.password message, got:\n%s", bootOut)
+	}
+	if !sawAuthKeysInstall {
+		t.Fatal("expected authorized_keys install command to execute")
+	}
+	loaded, err = state.Load(stateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1, _ = loaded.FindServer("vps1")
+	if s1.SSH.Password != "" || s1.SSH.KeyPath != srv.ClientKey {
+		t.Fatalf("expected password cleared and key_path updated, got %+v", s1.SSH)
+	}
+
+	// 4c. Running --clear-password again when no password is stored must NOT claim it cleared one.
+	bootOut2, err := runCLI(func(prompt string) (string, error) {
+		return sshPass, nil
+	}, "--ask-pass", "server", "bootstrap-key", "vps1",
+		"--pub-key", pubPath,
+		"--clear-password",
+	)
+	if err != nil {
+		t.Fatalf("second server bootstrap-key: %v", err)
+	}
+	if strings.Contains(bootOut2, "Cleared stored ssh.password") {
+		t.Fatalf("must not claim password was cleared when none was stored:\n%s", bootOut2)
+	}
+
+	// 5. After clearing stored password, `--ask-pass` prompts and authenticates without saving password!
+	statusOut2, err := runCLI(func(prompt string) (string, error) {
+		return sshPass, nil
+	}, "--ask-pass", "server", "status", "vps1")
+	if err != nil || !strings.Contains(statusOut2, "Ubuntu 24.04.2 LTS") {
+		t.Fatalf("server status --ask-pass failed: err=%v out=%s", err, statusOut2)
 	}
 }

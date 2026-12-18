@@ -23,7 +23,7 @@ func (a *App) newInboundCmd() *cobra.Command {
 	}
 
 	var port, mtu int
-	var subnet, mode, preset string
+	var subnet, subnetV6, mode, preset string
 	addCmd := &cobra.Command{
 		Use:   "add <server-id> <inbound-id>",
 		Short: "Add a new AWG inbound endpoint to a server",
@@ -43,6 +43,13 @@ func (a *App) newInboundCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			addrV6 := ""
+			if strings.TrimSpace(subnetV6) != "" {
+				addrV6, err = state.DefaultInboundAddressV6(subnetV6)
+				if err != nil {
+					return err
+				}
+			}
 			priv, pub, err := crypto.GenerateKeyPair()
 			if err != nil {
 				return err
@@ -54,6 +61,8 @@ func (a *App) newInboundCmd() *cobra.Command {
 				ListenPort:      port,
 				Subnet:          subnet,
 				Address:         addr,
+				SubnetV6:        strings.TrimSpace(subnetV6),
+				AddressV6:       addrV6,
 				MTU:             mtu,
 				PrivateKey:      priv,
 				PublicKey:       pub,
@@ -77,22 +86,33 @@ func (a *App) newInboundCmd() *cobra.Command {
 				return err
 			}
 			if a.JSONOutput {
-				return a.writeJSON(map[string]any{
+				res := map[string]any{
 					"server_id":        serverID,
 					"inbound_id":       inboundID,
 					"obfuscation_mode": inb.ObfuscationMode,
 					"listen_port":      inb.ListenPort,
 					"address":          inb.Address,
 					"public_key":       inb.PublicKey,
-				})
+				}
+				if inb.AddressV6 != "" {
+					res["subnet_v6"] = inb.SubnetV6
+					res["address_v6"] = inb.AddressV6
+				}
+				return a.writeJSON(res)
 			}
-			fmt.Fprintf(a.Out, "Added inbound %s/%s (mode=%s, udp/%d, addr=%s, mtu=%d)\n",
-				serverID, inboundID, inb.ObfuscationMode, inb.ListenPort, inb.Address, inb.MTU)
+			if inb.AddressV6 != "" {
+				fmt.Fprintf(a.Out, "Added inbound %s/%s (mode=%s, udp/%d, addr=%s, addr_v6=%s, mtu=%d)\n",
+					serverID, inboundID, inb.ObfuscationMode, inb.ListenPort, inb.Address, inb.AddressV6, inb.MTU)
+			} else {
+				fmt.Fprintf(a.Out, "Added inbound %s/%s (mode=%s, udp/%d, addr=%s, mtu=%d)\n",
+					serverID, inboundID, inb.ObfuscationMode, inb.ListenPort, inb.Address, inb.MTU)
+			}
 			return nil
 		},
 	}
 	addCmd.Flags().IntVar(&port, "port", 51820, "UDP listen port")
 	addCmd.Flags().StringVar(&subnet, "subnet", "", "IPv4 tunnel subnet CIDR (e.g. 10.10.0.0/24)")
+	addCmd.Flags().StringVar(&subnetV6, "subnet-v6", "", "Optional IPv6 tunnel subnet CIDR for dual-stack (e.g. fd00:10:10::/64)")
 	addCmd.Flags().IntVar(&mtu, "mtu", 1280, "Interface MTU")
 	addCmd.Flags().StringVar(&mode, "mode", string(state.ObfuscationAWG31), "Obfuscation mode: awg31 or plain")
 	addCmd.Flags().StringVar(&preset, "preset", awg.PresetRFStrict, "AWG 3.1 preset when --mode=awg31 (rf-strict, rf-balanced)")
@@ -116,8 +136,13 @@ func (a *App) newInboundCmd() *cobra.Command {
 					continue
 				}
 				for _, inb := range srv.Inbounds {
-					fmt.Fprintf(a.Out, "%s/%-16s mode=%-6s udp/%-5d subnet=%-16s mtu=%d\n",
-						srv.ID, inb.ID, inb.ObfuscationMode, inb.ListenPort, inb.Subnet, inb.MTU)
+					if inb.SubnetV6 != "" {
+						fmt.Fprintf(a.Out, "%s/%-16s mode=%-6s udp/%-5d subnet=%-16s subnet_v6=%-20s mtu=%d\n",
+							srv.ID, inb.ID, inb.ObfuscationMode, inb.ListenPort, inb.Subnet, inb.SubnetV6, inb.MTU)
+					} else {
+						fmt.Fprintf(a.Out, "%s/%-16s mode=%-6s udp/%-5d subnet=%-16s mtu=%d\n",
+							srv.ID, inb.ID, inb.ObfuscationMode, inb.ListenPort, inb.Subnet, inb.MTU)
+					}
 				}
 			}
 			return nil
@@ -246,6 +271,14 @@ func (a *App) newOutboundCmd() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("allocate IP on %s/%s: %w", toServer, toInbound, err)
 			}
+			addrs := []string{allocIP}
+			allocIPv6, err := net.AllocateInboundIPv6(toServer, toInbound)
+			if err != nil {
+				return fmt.Errorf("allocate IPv6 on %s/%s: %w", toServer, toInbound, err)
+			}
+			if allocIPv6 != "" {
+				addrs = append(addrs, allocIPv6)
+			}
 			priv, pub, err := crypto.GenerateKeyPair()
 			if err != nil {
 				return err
@@ -281,8 +314,8 @@ func (a *App) newOutboundCmd() *cobra.Command {
 				PrivateKey:          priv,
 				PublicKey:           pub,
 				PreSharedKey:        psk,
-				Address:             []string{allocIP},
-				PersistentKeepalive: 25,
+				Address:             addrs,
+				PersistentKeepalive: "25",
 			}
 
 			srcSrv.Outbounds = append(srcSrv.Outbounds, ob)
@@ -290,7 +323,7 @@ func (a *App) newOutboundCmd() *cobra.Command {
 				return err
 			}
 			fmt.Fprintf(a.Out, "Added server_link %s/%s -> %s/%s (ip=%s, mode=%s, detour=%q, mtu=%d)\n",
-				fromServer, outboundID, toServer, toInbound, allocIP, mode, linkDetour, mtu)
+				fromServer, outboundID, toServer, toInbound, strings.Join(addrs, ","), mode, linkDetour, mtu)
 			return nil
 		},
 	}

@@ -346,7 +346,7 @@ func (a *Account) ToOutbound(opts OutboundOptions) (*state.Outbound, error) {
 			Port:                epPort,
 			PublicKey:           a.PeerPubKey,
 			AllowedIPs:          []string{"0.0.0.0/0", "::/0"},
-			PersistentKeepalive: 25,
+			PersistentKeepalive: "25",
 			Reserved:            state.ReservedBytes(a.Reserved),
 		},
 		AWGClient: awgClient,

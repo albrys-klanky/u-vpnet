@@ -68,11 +68,13 @@ type Server struct {
 }
 
 // SSHConfig stores SSH connection metadata.
-// Passwords and private key contents are NEVER stored here.
+// Password may optionally be stored in network.json (0600, recommended with `u-vpnet state encrypt`)
+// and is always redacted from stdout/stderr/JSON output. Inline private SSH keys are forbidden.
 type SSHConfig struct {
 	Port               int    `json:"port"`
 	User               string `json:"user"`
 	KeyPath            string `json:"key_path,omitempty"`
+	Password           string `json:"password,omitempty"`
 	HostKeyFingerprint string `json:"host_key_fingerprint"`
 	ProxyJump          string `json:"proxy_jump,omitempty"`
 	SOCKS5Proxy        string `json:"socks5_proxy,omitempty"`
@@ -84,6 +86,8 @@ type Inbound struct {
 	ListenPort      int              `json:"listen_port"`
 	Subnet          string           `json:"subnet"`
 	Address         string           `json:"address"`
+	SubnetV6        string           `json:"subnet_v6,omitempty"`
+	AddressV6       string           `json:"address_v6,omitempty"`
 	MTU             int              `json:"mtu"`
 	PrivateKey      string           `json:"private_key"`
 	PublicKey       string           `json:"public_key"`
@@ -106,20 +110,119 @@ type AWGServerConfig struct {
 }
 
 type AWGClientDefaults struct {
-	Jc                     int    `json:"jc,omitempty"`
-	Jmin                   int    `json:"jmin,omitempty"`
-	Jmax                   int    `json:"jmax,omitempty"`
-	I1                     string `json:"i1,omitempty"`
-	I2                     string `json:"i2,omitempty"`
-	I3                     string `json:"i3,omitempty"`
-	I4                     string `json:"i4,omitempty"`
-	I5                     string `json:"i5,omitempty"`
-	ContentPaddingAddition string `json:"content_padding_addition,omitempty"`
-	RekeyAfterTime         string `json:"rekey_after_time,omitempty"`
-	RekeyTimeout           string `json:"rekey_timeout,omitempty"`
-	RejectAfterTime        string `json:"reject_after_time,omitempty"`
-	KeepaliveTimeout       string `json:"keepalive_timeout,omitempty"`
-	MaxHandshakeAttempts   string `json:"max_handshake_attempts,omitempty"`
+	Jc                     int         `json:"jc,omitempty"`
+	Jmin                   int         `json:"jmin,omitempty"`
+	Jmax                   int         `json:"jmax,omitempty"`
+	I1                     string      `json:"i1,omitempty"`
+	I2                     string      `json:"i2,omitempty"`
+	I3                     string      `json:"i3,omitempty"`
+	I4                     string      `json:"i4,omitempty"`
+	I5                     string      `json:"i5,omitempty"`
+	ContentPaddingAddition string      `json:"content_padding_addition,omitempty"`
+	RekeyAfterTime         string      `json:"rekey_after_time,omitempty"`
+	RekeyTimeout           string      `json:"rekey_timeout,omitempty"`
+	RejectAfterTime        string      `json:"reject_after_time,omitempty"`
+	KeepaliveTimeout       string      `json:"keepalive_timeout,omitempty"`
+	MaxHandshakeAttempts   string      `json:"max_handshake_attempts,omitempty"`
+	PersistentKeepalive    Uint16Range `json:"persistent_keepalive,omitempty"`
+}
+
+// Uint16Range represents either a single uint16 value ("25") or a range ("25-35").
+// It marshals single numeric values as JSON integers (25) for backward compatibility and
+// u-sing-box option.AWGUint16Range compatibility, and ranges as JSON strings ("25-35").
+// It unmarshals both JSON integers (e.g. 25, 0) and JSON strings (e.g. "25", "25-35", "").
+type Uint16Range string
+
+// Uint16RangeFromInt creates a Uint16Range from a non-negative integer (0 yields "").
+func Uint16RangeFromInt(v int) Uint16Range {
+	if v <= 0 {
+		return ""
+	}
+	return Uint16Range(strconv.Itoa(v))
+}
+
+// IsZero reports whether the range is unset or zero.
+func (r Uint16Range) IsZero() bool {
+	s := trimSpaceASCII(string(r))
+	return s == "" || s == "0" || s == "0-0"
+}
+
+// String returns the trimmed string representation.
+func (r Uint16Range) String() string {
+	return trimSpaceASCII(string(r))
+}
+
+func (r Uint16Range) MarshalJSON() ([]byte, error) {
+	s := trimSpaceASCII(string(r))
+	if s == "" {
+		return []byte("0"), nil
+	}
+	if n, err := strconv.ParseUint(s, 10, 16); err == nil {
+		return json.Marshal(n)
+	}
+	return json.Marshal(s)
+}
+
+func (r *Uint16Range) UnmarshalJSON(data []byte) error {
+	trimmed := trimSpaceASCII(string(data))
+	if trimmed == "" || trimmed == "null" {
+		*r = ""
+		return nil
+	}
+	var num int
+	if err := json.Unmarshal(data, &num); err == nil {
+		if num < 0 || num > 65535 {
+			return fmt.Errorf("uint16 range value %d out of range 0..65535", num)
+		}
+		if num == 0 {
+			*r = ""
+			return nil
+		}
+		*r = Uint16Range(strconv.Itoa(num))
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil {
+		s = normalizeUint16RangeString(s)
+		*r = Uint16Range(s)
+		return nil
+	}
+	return fmt.Errorf("invalid uint16 range field: %s", string(data))
+}
+
+func normalizeUint16RangeString(s string) string {
+	s = trimSpaceASCII(s)
+	if s == "" || s == "0" {
+		return ""
+	}
+	dash := -1
+	for i := 0; i < len(s); i++ {
+		if s[i] == '-' {
+			dash = i
+			break
+		}
+	}
+	if dash >= 0 {
+		lo := trimSpaceASCII(s[:dash])
+		hi := trimSpaceASCII(s[dash+1:])
+		if lo == "0" && hi == "0" {
+			return ""
+		}
+		return lo + "-" + hi
+	}
+	return s
+}
+
+func trimSpaceASCII(s string) string {
+	start := 0
+	for start < len(s) && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n') {
+		start++
+	}
+	end := len(s)
+	for end > start && (s[end-1] == ' ' || s[end-1] == '\t' || s[end-1] == '\r' || s[end-1] == '\n') {
+		end--
+	}
+	return s[start:end]
 }
 
 type Outbound struct {
@@ -132,7 +235,7 @@ type Outbound struct {
 	PublicKey           string           `json:"public_key"`
 	PreSharedKey        string           `json:"pre_shared_key,omitempty"`
 	Address             []string         `json:"address"`
-	PersistentKeepalive int              `json:"persistent_keepalive,omitempty"`
+	PersistentKeepalive Uint16Range      `json:"persistent_keepalive,omitempty"`
 	Peer                *OutboundPeer    `json:"peer,omitempty"`
 	AWGClient           *AWGClientConfig `json:"awg_client,omitempty"`
 	AWGServer           *AWGServerConfig `json:"awg_server,omitempty"`
@@ -193,7 +296,7 @@ type OutboundPeer struct {
 	PublicKey           string        `json:"public_key"`
 	PreSharedKey        string        `json:"pre_shared_key,omitempty"`
 	AllowedIPs          []string      `json:"allowed_ips"`
-	PersistentKeepalive int           `json:"persistent_keepalive,omitempty"`
+	PersistentKeepalive Uint16Range   `json:"persistent_keepalive,omitempty"`
 	Reserved            ReservedBytes `json:"reserved,omitempty"`
 }
 
@@ -236,6 +339,7 @@ type Client struct {
 	ServerID     string `json:"server_id"`
 	InboundID    string `json:"inbound_id"`
 	Address      string `json:"address"`
+	AddressV6    string `json:"address_v6,omitempty"`
 	MTU          int    `json:"mtu"`
 	PrivateKey   string `json:"private_key"`
 	PublicKey    string `json:"public_key"`

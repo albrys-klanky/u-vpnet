@@ -41,16 +41,25 @@ func (a *App) newClientCmd() *cobra.Command {
 				return err
 			}
 			if a.JSONOutput {
-				return a.writeJSON(map[string]any{
+				res := map[string]any{
 					"id":      cl.ID,
 					"user":    cl.User,
 					"profile": cl.Profile,
 					"address": cl.Address,
 					"mtu":     cl.MTU,
-				})
+				}
+				if cl.AddressV6 != "" {
+					res["address_v6"] = cl.AddressV6
+				}
+				return a.writeJSON(res)
 			}
-			fmt.Fprintf(a.Out, "Added client %q (user=%s, profile=%s, ip=%s, mtu=%d)\n",
-				cl.ID, cl.User, cl.Profile, cl.Address, cl.MTU)
+			if cl.AddressV6 != "" {
+				fmt.Fprintf(a.Out, "Added client %q (user=%s, profile=%s, ip=%s, ip6=%s, mtu=%d)\n",
+					cl.ID, cl.User, cl.Profile, cl.Address, cl.AddressV6, cl.MTU)
+			} else {
+				fmt.Fprintf(a.Out, "Added client %q (user=%s, profile=%s, ip=%s, mtu=%d)\n",
+					cl.ID, cl.User, cl.Profile, cl.Address, cl.MTU)
+			}
 			return nil
 		},
 	}
@@ -101,8 +110,13 @@ func (a *App) newClientCmd() *cobra.Command {
 				if cl.Revoked {
 					status = "revoked"
 				}
-				fmt.Fprintf(a.Out, "%-20s user=%-10s profile=%-12s %s/%s ip=%-14s mtu=%d [%s]\n",
-					cl.ID, cl.User, cl.Profile, cl.ServerID, cl.InboundID, cl.Address, cl.MTU, status)
+				if cl.AddressV6 != "" {
+					fmt.Fprintf(a.Out, "%-20s user=%-10s profile=%-12s %s/%s ip=%-14s ip6=%-24s mtu=%d [%s]\n",
+						cl.ID, cl.User, cl.Profile, cl.ServerID, cl.InboundID, cl.Address, cl.AddressV6, cl.MTU, status)
+				} else {
+					fmt.Fprintf(a.Out, "%-20s user=%-10s profile=%-12s %s/%s ip=%-14s mtu=%d [%s]\n",
+						cl.ID, cl.User, cl.Profile, cl.ServerID, cl.InboundID, cl.Address, cl.MTU, status)
+				}
 			}
 			return nil
 		},
@@ -259,19 +273,27 @@ func (a *App) newClientCmd() *cobra.Command {
 			if a.JSONOutput {
 				out := make([]map[string]any, 0, len(created))
 				for _, cl := range created {
-					out = append(out, map[string]any{
+					entry := map[string]any{
 						"id":      cl.ID,
 						"user":    cl.User,
 						"profile": cl.Profile,
 						"address": cl.Address,
 						"mtu":     cl.MTU,
-					})
+					}
+					if cl.AddressV6 != "" {
+						entry["address_v6"] = cl.AddressV6
+					}
+					out = append(out, entry)
 				}
 				return a.writeJSON(out)
 			}
 			fmt.Fprintf(a.Out, "Created %d client profiles for %q:\n", len(created), user)
 			for _, cl := range created {
-				fmt.Fprintf(a.Out, "  - %-20s ip=%-14s mtu=%d\n", cl.ID, cl.Address, cl.MTU)
+				if cl.AddressV6 != "" {
+					fmt.Fprintf(a.Out, "  - %-20s ip=%-14s ip6=%-24s mtu=%d\n", cl.ID, cl.Address, cl.AddressV6, cl.MTU)
+				} else {
+					fmt.Fprintf(a.Out, "  - %-20s ip=%-14s mtu=%d\n", cl.ID, cl.Address, cl.MTU)
+				}
 			}
 			if bundleOutDir != "" {
 				fmt.Fprintf(a.Out, "Exported bundle files (0600) to %s\n", bundleOutDir)
@@ -308,6 +330,10 @@ func addClientRecord(net *state.Network, user, customID, serverID, inboundID, pr
 	if err != nil {
 		return nil, err
 	}
+	allocIPv6, err := net.AllocateInboundIPv6(serverID, inboundID)
+	if err != nil {
+		return nil, err
+	}
 	priv, pub, err := crypto.GenerateKeyPair()
 	if err != nil {
 		return nil, err
@@ -332,6 +358,7 @@ func addClientRecord(net *state.Network, user, customID, serverID, inboundID, pr
 		ServerID:     serverID,
 		InboundID:    inboundID,
 		Address:      allocIP,
+		AddressV6:    allocIPv6,
 		MTU:          mtu,
 		PrivateKey:   priv,
 		PublicKey:    pub,
@@ -342,16 +369,33 @@ func addClientRecord(net *state.Network, user, customID, serverID, inboundID, pr
 	return &net.Clients[len(net.Clients)-1], nil
 }
 
+// inferClientMTU calculates a safe cascade client MTU by walking the full outbound detour chain
+// (including 2-3+ hop chains and server_link target inbounds) and accounting for real WireGuard
+// overhead (>= 60 bytes per hop) plus AWG 3.1 S4 and ContentPaddingAddition upper bounds.
 func inferClientMTU(net *state.Network, serverID, inboundID, profile string) int {
-	mtu := net.Defaults.ClientMTUSingleHop
-	if mtu <= 0 {
-		mtu = 1220
+	singleDefault := net.Defaults.ClientMTUSingleHop
+	if singleDefault <= 0 {
+		singleDefault = 1220
 	}
+	multiDefault := net.Defaults.ClientMTUMultiHop
+	if multiDefault <= 0 {
+		multiDefault = 1140
+	}
+
 	srv, _ := net.FindServer(serverID)
 	if srv == nil {
-		return mtu
+		return singleDefault
 	}
-	for _, rt := range srv.Routes {
+	inb, _ := srv.FindInbound(inboundID)
+
+	inbExtra := 0
+	if inb != nil {
+		inbExtra = validator.AWGTransportExtra(inb.ObfuscationMode, inb.AWG, nil, nil)
+	}
+
+	var routedOB *state.Outbound
+	for ri := range srv.Routes {
+		rt := &srv.Routes[ri]
 		if rt.InboundID != inboundID {
 			continue
 		}
@@ -365,24 +409,111 @@ func inferClientMTU(net *state.Network, serverID, inboundID, profile string) int
 		if !matched {
 			continue
 		}
-		if ob, _ := srv.FindOutbound(rt.TargetOutbound); ob != nil {
-			if ob.Kind == state.OutboundKindServerLink || ob.Detour != "" {
-				if net.Defaults.ClientMTUMultiHop > 0 {
-					mtu = net.Defaults.ClientMTUMultiHop
-				} else {
-					mtu = 1140
-				}
-			}
-			if mtu >= ob.MTU {
-				mtu = ob.MTU - 40
-			}
+		if rt.TargetOutbound != "direct" {
+			routedOB, _ = srv.FindOutbound(rt.TargetOutbound)
 		}
 		break
 	}
-	if inb, _ := srv.FindInbound(inboundID); inb != nil && mtu > inb.MTU {
+
+	mtu := singleDefault
+	if routedOB != nil {
+		// Build detour chain from outermost (root, no detour) to innermost (routedOB).
+		var chain []*state.Outbound
+		seen := make(map[string]bool)
+		for cur := routedOB; cur != nil && !seen[cur.ID]; {
+			seen[cur.ID] = true
+			chain = append(chain, cur)
+			if cur.Detour == "" {
+				break
+			}
+			next, _ := srv.FindOutbound(cur.Detour)
+			cur = next
+		}
+		// Reverse so chain[0] is the root outbound and chain[len-1] is routedOB.
+		for i, j := 0, len(chain)-1; i < j; i, j = i+1, j-1 {
+			chain[i], chain[j] = chain[j], chain[i]
+		}
+
+		// Compute effective inner MTU walking from root outbound down to routedOB.
+		effMTU := chain[0].MTU
+		if effMTU <= 0 {
+			effMTU = 1280
+		}
+		for i := 1; i < len(chain); i++ {
+			hop := chain[i]
+			hopOverhead := outboundHopOverhead(net, hop)
+			effMTU -= hopOverhead
+			if hop.MTU > 0 && hop.MTU < effMTU {
+				effMTU = hop.MTU
+			}
+			if hop.Kind == state.OutboundKindServerLink {
+				if tSrv, _ := net.FindServer(hop.TargetServerID); tSrv != nil {
+					if tInb, _ := tSrv.FindInbound(hop.TargetInboundID); tInb != nil && tInb.MTU > 0 && tInb.MTU < effMTU {
+						effMTU = tInb.MTU
+					}
+				}
+			}
+		}
+		// If routedOB is a single-hop server_link (len(chain)==1), still respect target inbound MTU.
+		if len(chain) == 1 && routedOB.Kind == state.OutboundKindServerLink {
+			if tSrv, _ := net.FindServer(routedOB.TargetServerID); tSrv != nil {
+				if tInb, _ := tSrv.FindInbound(routedOB.TargetInboundID); tInb != nil && tInb.MTU > 0 && tInb.MTU < effMTU {
+					effMTU = tInb.MTU
+				}
+			}
+		}
+
+		// Client MTU must stay strictly below routedOB.MTU and leave full WireGuard + inbound AWG overhead.
+		clientOverhead := validator.WireGuardBaseOverhead + inbExtra
+		calcMTU := effMTU - clientOverhead
+		if routedOB.MTU > 0 && calcMTU >= routedOB.MTU {
+			calcMTU = routedOB.MTU - clientOverhead
+		}
+
+		pref := singleDefault
+		if len(chain) > 1 || routedOB.Kind == state.OutboundKindServerLink {
+			pref = multiDefault
+		}
+		if calcMTU < pref {
+			mtu = calcMTU
+		} else {
+			mtu = pref
+		}
+	} else if inb != nil && inbExtra > 0 {
+		if inb.MTU-inbExtra < mtu {
+			mtu = inb.MTU - inbExtra
+		}
+	}
+
+	if inb != nil && inb.MTU > 0 && mtu > inb.MTU {
 		mtu = inb.MTU
 	}
+	if mtu < validator.MinSupportedMTU {
+		mtu = validator.MinSupportedMTU
+	}
 	return mtu
+}
+
+func outboundHopOverhead(net *state.Network, ob *state.Outbound) int {
+	return outboundHopOverheadWithCPA(net, ob, true)
+}
+
+func outboundHopOverheadWithCPA(net *state.Network, ob *state.Outbound, includeMaxCPA bool) int {
+	var srvAWG *state.AWGServerConfig
+	if ob.Kind == state.OutboundKindServerLink {
+		if tSrv, _ := net.FindServer(ob.TargetServerID); tSrv != nil {
+			if tInb, _ := tSrv.FindInbound(ob.TargetInboundID); tInb != nil {
+				srvAWG = tInb.AWG
+			}
+		}
+	} else {
+		srvAWG = ob.AWGServer
+	}
+	var cliAWG *state.AWGClientConfig
+	if includeMaxCPA {
+		cliAWG = ob.AWGClient
+	}
+	return validator.AWGHopOverhead(ob.ObfuscationMode, srvAWG, cliAWG, nil)
 }
 
 func safeClientConfPath(outDir, clientID string) (string, error) {

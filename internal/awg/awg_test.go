@@ -209,3 +209,180 @@ func TestWriteSecretFile0600TightensExistingPerms(t *testing.T) {
 		t.Fatalf("expected 0600 after overwrite, got %o", info.Mode().Perm())
 	}
 }
+
+func TestParseAmneziaPremiumConfWithLargeSAndKeepaliveRange(t *testing.T) {
+	priv, _, err := crypto.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, peerPub, err := crypto.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hpk, err := crypto.GenerateRandomKey32()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	premiumConf := `
+[Interface]
+PrivateKey = ` + priv + `
+Address = 10.8.1.2/32
+DNS = 1.1.1.1
+MTU = 1280
+Jc = 4
+Jmin = 40
+Jmax = 70
+S1 = 1131
+S2 = 1232
+S3 = 1004
+S4 = 12
+H1 = 100001-200000
+H2 = 300001-400000
+H3 = 500001-600000
+H4 = 700001-800000
+I1 = <b 0xc70000000108><r 8><b 0x0000><r 16>
+HeaderProtectionKey = ` + hpk + `
+ContentPaddingAddition = 0-32
+RandomTrailers = off
+DisableCookies = on
+
+[Peer]
+PublicKey = ` + peerPub + `
+AllowedIPs = 0.0.0.0/0, ::/0
+Endpoint = 198.51.100.77:51820
+PersistentKeepalive = 25-35
+`
+	parsed, err := ParseConf(premiumConf)
+	if err != nil {
+		t.Fatalf("ParseConf Amnezia Premium: %v", err)
+	}
+	if parsed.PersistentKeepalive != "25-35" {
+		t.Fatalf("expected PersistentKeepalive 25-35, got %q", parsed.PersistentKeepalive)
+	}
+	ob, err := parsed.ToOutbound(ImportOptions{
+		ID:   "amnezia-premium",
+		Kind: state.OutboundKindCustom,
+	})
+	if err != nil {
+		t.Fatalf("ToOutbound: %v", err)
+	}
+	if ob.ObfuscationMode != state.ObfuscationAWG31 {
+		t.Fatalf("expected awg31 mode, got %q", ob.ObfuscationMode)
+	}
+	if ob.AWGServer == nil || ob.AWGServer.S1 != 1131 || ob.AWGServer.S2 != 1232 || ob.AWGServer.S3 != 1004 || ob.AWGServer.S4 != 12 {
+		t.Fatalf("unexpected AWGServer S1..S4: %+v", ob.AWGServer)
+	}
+	if ob.Peer.PersistentKeepalive != "25-35" {
+		t.Fatalf("expected outbound peer keepalive 25-35, got %q", ob.Peer.PersistentKeepalive)
+	}
+
+	// Verify full state validation accepts this imported Amnezia Premium outbound!
+	net := state.NewNetwork("amnezia-test", state.EngineTypeUSingBox)
+	net.Servers = []state.Server{
+		{
+			ID:   "ru-vps",
+			Host: "198.51.100.10",
+			SSH: state.SSHConfig{
+				Port:               22,
+				User:               "ubuntu",
+				HostKeyFingerprint: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+			},
+			Outbounds: []state.Outbound{*ob},
+		},
+	}
+	if res := validator.Validate(net); res.HasErrors() {
+		t.Fatalf("expected Amnezia Premium outbound to pass validator, got: %v", res.Err())
+	}
+
+	// Invalid keepalive range must be rejected at parse time.
+	badConf := strings.Replace(premiumConf, "PersistentKeepalive = 25-35", "PersistentKeepalive = 35-25", 1)
+	if _, err := ParseConf(badConf); err == nil || !strings.Contains(err.Error(), "PersistentKeepalive") {
+		t.Fatalf("expected invalid PersistentKeepalive range error, got: %v", err)
+	}
+}
+
+func TestRenderClientConfDualStackAndKeepaliveRange(t *testing.T) {
+	srvPriv, srvPub, _ := crypto.GenerateKeyPair()
+	clPriv, clPub, _ := crypto.GenerateKeyPair()
+	preset, err := GenerateServerPreset(PresetRFBalanced)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preset.ClientDefaults.PersistentKeepalive = "25-35"
+
+	net := state.NewNetwork("dualstack", state.EngineTypeUSingBox)
+	net.Servers = []state.Server{
+		{
+			ID:   "ru-vps",
+			Host: "198.51.100.10",
+			Inbounds: []state.Inbound{
+				{
+					ID:              "ru-awg-in",
+					ObfuscationMode: state.ObfuscationAWG31,
+					ListenPort:      51820,
+					Subnet:          "10.10.0.0/24",
+					Address:         "10.10.0.1/24",
+					SubnetV6:        "fd00:10:10::/64",
+					AddressV6:       "fd00:10:10::1/64",
+					MTU:             1280,
+					PrivateKey:      srvPriv,
+					PublicKey:       srvPub,
+					AWG:             preset,
+				},
+			},
+		},
+	}
+	net.Clients = []state.Client{
+		{
+			ID:         "alice-ds",
+			User:       "alice",
+			Profile:    "warp",
+			ServerID:   "ru-vps",
+			InboundID:  "ru-awg-in",
+			Address:    "10.10.0.2/32",
+			AddressV6:  "fd00:10:10::2/128",
+			MTU:        1140,
+			PrivateKey: clPriv,
+			PublicKey:  clPub,
+		},
+	}
+
+	conf, err := RenderClientConf(net, "alice-ds")
+	if err != nil {
+		t.Fatalf("RenderClientConf: %v", err)
+	}
+	if !strings.Contains(conf, "Address = 10.10.0.2/32, fd00:10:10::2/128\n") {
+		t.Fatalf("expected dual-stack Address line, got:\n%s", conf)
+	}
+	if !strings.Contains(conf, "PersistentKeepalive = 25-35\n") {
+		t.Fatalf("expected PersistentKeepalive = 25-35, got:\n%s", conf)
+	}
+}
+
+func TestParseConfNormalizesKeepaliveSpacingAndZeroRange(t *testing.T) {
+	priv, _, _ := crypto.GenerateKeyPair()
+	_, peerPub, _ := crypto.GenerateKeyPair()
+
+	for _, tc := range []struct {
+		raw  string
+		want state.Uint16Range
+	}{
+		{"25 - 35", "25-35"},
+		{" 25-35 ", "25-35"},
+		{"0-0", ""},
+		{"0 - 0", ""},
+		{"0", ""},
+	} {
+		t.Run(tc.raw, func(t *testing.T) {
+			conf := "[Interface]\nPrivateKey = " + priv + "\nAddress = 10.0.0.2/32\n\n[Peer]\nPublicKey = " + peerPub + "\nEndpoint = 198.51.100.1:51820\nAllowedIPs = 0.0.0.0/0\nPersistentKeepalive = " + tc.raw + "\n"
+			parsed, err := ParseConf(conf)
+			if err != nil {
+				t.Fatalf("ParseConf(%q): %v", tc.raw, err)
+			}
+			if parsed.PersistentKeepalive != tc.want {
+				t.Fatalf("ParseConf(%q) PersistentKeepalive = %q, want %q", tc.raw, parsed.PersistentKeepalive, tc.want)
+			}
+		})
+	}
+}

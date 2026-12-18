@@ -139,13 +139,13 @@ type awgEndpoint struct {
 
 // awgPeer matches u-sing-box option.AWGPeer (option/awg.go:60-68).
 type awgPeer struct {
-	Address                     string   `json:"address,omitempty"`
-	Port                        uint16   `json:"port,omitempty"`
-	PublicKey                   string   `json:"public_key"`
-	PreSharedKey                string   `json:"pre_shared_key,omitempty"`
-	AllowedIPs                  []string `json:"allowed_ips"`
-	PersistentKeepaliveInterval uint16   `json:"persistent_keepalive_interval,omitempty"`
-	Reserved                    []int    `json:"reserved,omitempty"`
+	Address                     string            `json:"address,omitempty"`
+	Port                        uint16            `json:"port,omitempty"`
+	PublicKey                   string            `json:"public_key"`
+	PreSharedKey                string            `json:"pre_shared_key,omitempty"`
+	AllowedIPs                  []string          `json:"allowed_ips"`
+	PersistentKeepaliveInterval state.Uint16Range `json:"persistent_keepalive_interval,omitempty"`
+	Reserved                    []int             `json:"reserved,omitempty"`
 }
 
 type directOutbound struct {
@@ -206,11 +206,15 @@ func (c *Compiler) CompileServer(net *state.Network, serverID string) ([]byte, e
 	})
 
 	for _, inb := range inbounds {
+		inbAddrs := []string{inb.Address}
+		if inb.AddressV6 != "" {
+			inbAddrs = append(inbAddrs, inb.AddressV6)
+		}
 		ep := awgEndpoint{
 			Type:       "awg",
 			Tag:        inb.ID,
 			PrivateKey: inb.PrivateKey,
-			Address:    []string{inb.Address},
+			Address:    inbAddrs,
 			MTU:        uint32(inb.MTU),
 			ListenPort: uint16(inb.ListenPort),
 			Peers:      []awgPeer{},
@@ -222,10 +226,14 @@ func (c *Compiler) CompileServer(net *state.Network, serverID string) ([]byte, e
 
 		// Active end-user clients on this inbound.
 		for _, cl := range net.ActiveClientsForInbound(srv.ID, inb.ID) {
+			allowed := []string{cl.Address}
+			if cl.AddressV6 != "" {
+				allowed = append(allowed, cl.AddressV6)
+			}
 			ep.Peers = append(ep.Peers, awgPeer{
 				PublicKey:    cl.PublicKey,
 				PreSharedKey: cl.PreSharedKey,
-				AllowedIPs:   []string{cl.Address},
+				AllowedIPs:   allowed,
 			})
 		}
 
@@ -237,7 +245,7 @@ func (c *Compiler) CompileServer(net *state.Network, serverID string) ([]byte, e
 			ep.Peers = append(ep.Peers, awgPeer{
 				PublicKey:    link.Outbound.PublicKey,
 				PreSharedKey: link.Outbound.PreSharedKey,
-				AllowedIPs:   []string{link.Outbound.Address[0]},
+				AllowedIPs:   append([]string(nil), link.Outbound.Address...),
 			})
 		}
 
@@ -355,8 +363,8 @@ func compileOutboundEndpoint(net *state.Network, ob state.Outbound, domainResolv
 		}
 
 		keepalive := ob.PersistentKeepalive
-		if keepalive == 0 {
-			keepalive = 25
+		if keepalive.IsZero() {
+			keepalive = "25"
 		}
 		ep.Peers = []awgPeer{
 			{
@@ -365,7 +373,7 @@ func compileOutboundEndpoint(net *state.Network, ob state.Outbound, domainResolv
 				PublicKey:                   targetInb.PublicKey,
 				PreSharedKey:                ob.PreSharedKey,
 				AllowedIPs:                  []string{"0.0.0.0/0", "::/0"},
-				PersistentKeepaliveInterval: uint16(keepalive),
+				PersistentKeepaliveInterval: keepalive,
 			},
 		}
 
@@ -387,8 +395,11 @@ func compileOutboundEndpoint(net *state.Network, ob state.Outbound, domainResolv
 			psk = ob.PreSharedKey
 		}
 		keepalive := ob.Peer.PersistentKeepalive
-		if keepalive == 0 {
+		if keepalive.IsZero() {
 			keepalive = ob.PersistentKeepalive
+		}
+		if keepalive.IsZero() {
+			keepalive = ""
 		}
 		ep.Peers = []awgPeer{
 			{
@@ -397,7 +408,7 @@ func compileOutboundEndpoint(net *state.Network, ob state.Outbound, domainResolv
 				PublicKey:                   ob.Peer.PublicKey,
 				PreSharedKey:                psk,
 				AllowedIPs:                  append([]string(nil), ob.Peer.AllowedIPs...),
-				PersistentKeepaliveInterval: uint16(keepalive),
+				PersistentKeepaliveInterval: keepalive,
 				Reserved:                    uint8ToInts(ob.Peer.Reserved),
 			},
 		}
@@ -484,6 +495,9 @@ func resolveRouteSourceCIDRs(net *state.Network, serverID, inboundID string, rt 
 	if len(rt.MatchProfiles) > 0 {
 		for _, cl := range net.ActiveClientsForProfile(serverID, inboundID, rt.MatchProfiles) {
 			add(cl.Address)
+			if cl.AddressV6 != "" {
+				add(cl.AddressV6)
+			}
 		}
 	}
 

@@ -153,35 +153,43 @@ func RangesOverlap(a, b Uint32Range) bool {
 	return a.Min <= b.Max && b.Min <= a.Max
 }
 
-// ValidateUint16Range validates an AWG 3.1 uint16 range string ("25", "0-32", or "(off)" if allowOff).
-func ValidateUint16Range(s string, allowOff bool) error {
+// ParseUint16RangeBounds parses an AWG 3.1 uint16 range string ("25", "0-32", or "(off)" if allowOff)
+// and returns its closed [min, max] bounds. Empty string or "(off)" returns (0, 0, nil).
+func ParseUint16RangeBounds(s string, allowOff bool) (uint16, uint16, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
-		return nil
+		return 0, 0, nil
 	}
 	if allowOff && s == "(off)" {
-		return nil
+		return 0, 0, nil
 	}
 	if strings.Contains(s, "-") {
 		parts := strings.Split(s, "-")
 		if len(parts) != 2 {
-			return fmt.Errorf("invalid uint16 range %q", s)
+			return 0, 0, fmt.Errorf("invalid uint16 range %q", s)
 		}
 		lo, err := strconv.ParseUint(strings.TrimSpace(parts[0]), 10, 16)
 		if err != nil {
-			return fmt.Errorf("invalid min in %q: %w", s, err)
+			return 0, 0, fmt.Errorf("invalid min in %q: %w", s, err)
 		}
 		hi, err := strconv.ParseUint(strings.TrimSpace(parts[1]), 10, 16)
 		if err != nil {
-			return fmt.Errorf("invalid max in %q: %w", s, err)
+			return 0, 0, fmt.Errorf("invalid max in %q: %w", s, err)
 		}
 		if lo > hi {
-			return fmt.Errorf("min > max in %q", s)
+			return 0, 0, fmt.Errorf("min > max in %q", s)
 		}
-		return nil
+		return uint16(lo), uint16(hi), nil
 	}
-	if _, err := strconv.ParseUint(s, 10, 16); err != nil {
-		return fmt.Errorf("invalid uint16 value %q: %w", s, err)
+	v, err := strconv.ParseUint(s, 10, 16)
+	if err != nil {
+		return 0, 0, fmt.Errorf("invalid uint16 value %q: %w", s, err)
 	}
-	return nil
+	return uint16(v), uint16(v), nil
+}
+
+// ValidateUint16Range validates an AWG 3.1 uint16 range string ("25", "0-32", or "(off)" if allowOff).
+func ValidateUint16Range(s string, allowOff bool) error {
+	_, _, err := ParseUint16RangeBounds(s, allowOff)
+	return err
 }

@@ -3,12 +3,16 @@ package cli
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/albrys-klanky/u-vpnet/internal/crypto"
 	"github.com/albrys-klanky/u-vpnet/internal/ops"
 	"github.com/albrys-klanky/u-vpnet/internal/sshclient"
 	"github.com/albrys-klanky/u-vpnet/internal/state"
+	"github.com/albrys-klanky/u-vpnet/internal/validator"
 	"github.com/spf13/cobra"
 )
 
@@ -19,9 +23,9 @@ func (a *App) newServerCmd() *cobra.Command {
 	}
 
 	// server add
-	var host, user, keyPath, fingerprint, role, proxyJump, socks5 string
+	var host, user, keyPath, password, fingerprint, role, proxyJump, socks5 string
 	var port int
-	var probeOnAdd bool
+	var probeOnAdd, savePassword bool
 	addCmd := &cobra.Command{
 		Use:   "add <id>",
 		Short: "Register a server with pinned SSH SHA256 host key fingerprint",
@@ -35,6 +39,16 @@ func (a *App) newServerCmd() *cobra.Command {
 			if existing, _ := netState.FindServer(id); existing != nil {
 				return fmt.Errorf("server %q already exists", id)
 			}
+
+			storedPass := password
+			if savePassword && storedPass == "" {
+				p, err := a.promptSSHPassword(id, user, host)
+				if err != nil {
+					return err
+				}
+				storedPass = p
+			}
+
 			srv := state.Server{
 				ID:   id,
 				Role: role,
@@ -43,6 +57,7 @@ func (a *App) newServerCmd() *cobra.Command {
 					Port:               port,
 					User:               user,
 					KeyPath:            keyPath,
+					Password:           storedPass,
 					HostKeyFingerprint: fingerprint,
 					ProxyJump:          proxyJump,
 					SOCKS5Proxy:        socks5,
@@ -94,7 +109,9 @@ func (a *App) newServerCmd() *cobra.Command {
 	addCmd.Flags().StringVar(&host, "host", "", "Server IP or hostname (required)")
 	addCmd.Flags().IntVar(&port, "port", 22, "SSH port")
 	addCmd.Flags().StringVar(&user, "user", "ubuntu", "SSH username")
-	addCmd.Flags().StringVar(&keyPath, "key-path", "", "Path to SSH private key (optional if using ssh-agent)")
+	addCmd.Flags().StringVar(&keyPath, "key-path", "", "Path to SSH private key (optional if using ssh-agent or password)")
+	addCmd.Flags().StringVar(&password, "password", "", "Optional SSH password stored in network.json (EXPOSED in ps/shell history; prefer --save-password, --ask-pass, or UVPNET_SSH_PASSWORD)")
+	addCmd.Flags().BoolVar(&savePassword, "save-password", false, "Prompt interactively for SSH password (no echo) and store it in network.json")
 	addCmd.Flags().StringVar(&fingerprint, "fingerprint", "", "Pinned SSH host key fingerprint SHA256:... (required)")
 	addCmd.Flags().StringVar(&role, "role", "", "Optional logical role (e.g. entry, exit, relay)")
 	addCmd.Flags().StringVar(&proxyJump, "proxy-jump", "", "Optional bastion server ID from network.json")
@@ -340,8 +357,296 @@ func (a *App) newServerCmd() *cobra.Command {
 	}
 	rebootCmd.Flags().DurationVar(&rebootWaitTimeout, "wait-timeout", 5*time.Minute, "Maximum time to wait for server to come back online")
 
-	serverCmd.AddCommand(addCmd, listCmd, removeCmd, statusCmd, updatesCmd, rebootCmd)
+	// server bootstrap-key
+	var pubKeyPath, setKeyPath string
+	var clearPassword bool
+	bootstrapKeyCmd := &cobra.Command{
+		Use:   "bootstrap-key <id>",
+		Short: "Install a local SSH public key into ~/.ssh/authorized_keys on a server over pinned SSH",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			serverID := args[0]
+			netState, err := a.loadState()
+			if err != nil {
+				return err
+			}
+			srv, _ := netState.FindServer(serverID)
+			if srv == nil {
+				return fmt.Errorf("server %q not found", serverID)
+			}
+			expandedPub, err := expandCLIPath(pubKeyPath)
+			if err != nil {
+				return err
+			}
+			pubKeyBytes, err := os.ReadFile(expandedPub)
+			if err != nil {
+				return fmt.Errorf("read public key %q: %w", expandedPub, err)
+			}
+
+			ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
+			defer cancel()
+
+			r, err := a.dialServer(ctx, netState, srv)
+			if err != nil {
+				return fmt.Errorf("connect %q: %w", srv.ID, err)
+			}
+			keyFP, err := ops.BootstrapSSHKey(ctx, r, pubKeyBytes)
+			_ = r.Close()
+			if err != nil {
+				return err
+			}
+
+			if clearPassword && setKeyPath != "" {
+				expandedKey, err := expandCLIPath(setKeyPath)
+				if err != nil {
+					return err
+				}
+				if info, err := os.Stat(expandedKey); err != nil || info.IsDir() {
+					return fmt.Errorf("refusing to clear stored password: --set-key-path %q is not a readable local file", setKeyPath)
+				}
+			}
+
+			stateChanged := false
+			passwordCleared := false
+			if setKeyPath != "" {
+				srv.SSH.KeyPath = setKeyPath
+				stateChanged = true
+			}
+			if clearPassword && srv.SSH.Password != "" {
+				srv.SSH.Password = ""
+				passwordCleared = true
+				stateChanged = true
+			}
+			if stateChanged {
+				if err := a.saveState(netState); err != nil {
+					return err
+				}
+			}
+
+			if a.JSONOutput {
+				return a.writeJSON(map[string]any{
+					"server_id":        srv.ID,
+					"key_fingerprint":  keyFP,
+					"key_path":         srv.SSH.KeyPath,
+					"password_saved":   srv.SSH.Password != "",
+					"password_cleared": passwordCleared,
+				})
+			}
+			fmt.Fprintf(a.Out, "Installed SSH public key (%s) on %s\n", keyFP, srv.ID)
+			if setKeyPath != "" {
+				fmt.Fprintf(a.Out, "  Updated ssh.key_path = %s\n", setKeyPath)
+			}
+			if passwordCleared {
+				fmt.Fprintln(a.Out, "  Cleared stored ssh.password in network.json")
+			}
+			return nil
+		},
+	}
+	bootstrapKeyCmd.Flags().StringVar(&pubKeyPath, "pub-key", "", "Path to OpenSSH public key file (e.g. ~/.ssh/id_ed25519.pub) (required)")
+	bootstrapKeyCmd.Flags().StringVar(&setKeyPath, "set-key-path", "", "Optional path to corresponding private key to save as ssh.key_path in network.json")
+	bootstrapKeyCmd.Flags().BoolVar(&clearPassword, "clear-password", false, "Clear any stored ssh.password in network.json after installing the key")
+	_ = bootstrapKeyCmd.MarkFlagRequired("pub-key")
+
+	// server probe-mtu
+	var mtuTarget, mtuOutboundID string
+	var mtuMin, mtuMax int
+	var mtuIPv6, mtuApply, mtuUseTypical bool
+	probeMTUCmd := &cobra.Command{
+		Use:   "probe-mtu <id>",
+		Short: "Actively measure Path MTU from a server using DF ping and optionally apply tunnel MTU",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			serverID := args[0]
+			netState, err := a.loadState()
+			if err != nil {
+				return err
+			}
+			srv, _ := netState.FindServer(serverID)
+			if srv == nil {
+				return fmt.Errorf("server %q not found", serverID)
+			}
+			if mtuApply && mtuOutboundID == "" {
+				return fmt.Errorf("--apply requires --outbound <id>")
+			}
+			if mtuUseTypical && !mtuApply {
+				return fmt.Errorf("--use-typical requires --apply")
+			}
+
+			var ob *state.Outbound
+			target := strings.TrimSpace(mtuTarget)
+			if mtuOutboundID != "" {
+				ob, _ = srv.FindOutbound(mtuOutboundID)
+				if ob == nil {
+					return fmt.Errorf("outbound %q not found on server %q", mtuOutboundID, srv.ID)
+				}
+				if target == "" {
+					if ob.Kind == state.OutboundKindServerLink {
+						tSrv, _ := netState.FindServer(ob.TargetServerID)
+						if tSrv == nil {
+							return fmt.Errorf("target server %q for outbound %q not found", ob.TargetServerID, ob.ID)
+						}
+						target = tSrv.Host
+					} else if ob.Peer != nil && ob.Peer.Address != "" {
+						target = ob.Peer.Address
+					}
+				}
+			}
+			if target == "" {
+				if mtuIPv6 {
+					target = "2606:4700:4700::1111"
+				} else {
+					target = "1.1.1.1"
+				}
+			} else if tSrv, _ := netState.FindServer(target); tSrv != nil {
+				target = tSrv.Host
+			}
+
+			overheadWorst := validator.WireGuardBaseOverhead
+			overheadTypical := validator.WireGuardBaseOverhead
+			if ob != nil {
+				overheadWorst = outboundHopOverhead(netState, ob)
+				overheadTypical = outboundHopTypicalOverhead(netState, ob)
+			}
+
+			ctx, cancel := context.WithTimeout(cmd.Context(), 45*time.Second)
+			defer cancel()
+
+			r, err := a.dialServer(ctx, netState, srv)
+			if err != nil {
+				return fmt.Errorf("connect %q: %w", srv.ID, err)
+			}
+			defer r.Close()
+
+			res, err := ops.ProbePathMTU(ctx, r, target, ops.MTUProbeOptions{
+				IPv6:            mtuIPv6,
+				MinMTU:          mtuMin,
+				MaxMTU:          mtuMax,
+				OverheadWorst:   overheadWorst,
+				OverheadTypical: overheadTypical,
+			})
+			if err != nil {
+				return err
+			}
+
+			// If outbound detours through another tunnel, cap recommendation below the parent tunnel MTU.
+			detourNote := ""
+			if ob != nil && ob.Detour != "" {
+				if parentOB, _ := srv.FindOutbound(ob.Detour); parentOB != nil && parentOB.MTU > 0 {
+					detourNote = fmt.Sprintf("note: ping measured host underlay path; outbound detours through %q (MTU %d), so tunnel MTU is capped accordingly", parentOB.ID, parentOB.MTU)
+					capWorst := parentOB.MTU - overheadWorst
+					if res.RecommendedMTU > 0 && capWorst < res.RecommendedMTU {
+						if capWorst < validator.MinSupportedMTU {
+							res.RecommendedMTU = 0
+							res.Warning = fmt.Sprintf("parent detour %q MTU %d minus worst-case overhead %d gives %d (< %d)", parentOB.ID, parentOB.MTU, overheadWorst, capWorst, validator.MinSupportedMTU)
+						} else {
+							res.RecommendedMTU = capWorst
+						}
+					}
+					capTyp := parentOB.MTU - overheadTypical
+					if res.TypicalMTU > 0 && capTyp < res.TypicalMTU {
+						if capTyp < validator.MinSupportedMTU {
+							res.TypicalMTU = 0
+						} else {
+							res.TypicalMTU = capTyp
+						}
+					}
+				}
+			}
+
+			applied := false
+			appliedMTU := 0
+			if mtuApply && ob != nil {
+				chosen := res.RecommendedMTU
+				if mtuUseTypical && res.TypicalMTU > 0 {
+					chosen = res.TypicalMTU
+				}
+				if chosen < validator.MinSupportedMTU {
+					return fmt.Errorf("measured MTU %d is too low to apply safely (minimum %d)", chosen, validator.MinSupportedMTU)
+				}
+				ob.MTU = chosen
+				if err := a.saveState(netState); err != nil {
+					return err
+				}
+				applied = true
+				appliedMTU = chosen
+			}
+
+			if a.JSONOutput {
+				payload := map[string]any{
+					"server_id":        srv.ID,
+					"target_host":      res.TargetHost,
+					"family":           res.Family,
+					"path_mtu":         res.PathMTU,
+					"probes":           res.Probes,
+					"overhead_worst":   overheadWorst,
+					"overhead_typical": overheadTypical,
+					"recommended_mtu":  res.RecommendedMTU,
+					"typical_mtu":      res.TypicalMTU,
+					"applied":          applied,
+				}
+				if ob != nil {
+					payload["outbound_id"] = ob.ID
+				}
+				if applied {
+					payload["applied_mtu"] = appliedMTU
+				}
+				if res.Warning != "" {
+					payload["warning"] = res.Warning
+				}
+				if detourNote != "" {
+					payload["note"] = detourNote
+				}
+				return a.writeJSON(payload)
+			}
+
+			fmt.Fprintf(a.Out, "Path MTU from %s -> %s (%s): %d bytes (%d probes)\n",
+				srv.ID, res.TargetHost, res.Family, res.PathMTU, res.Probes)
+			if detourNote != "" {
+				fmt.Fprintf(a.Out, "  %s\n", detourNote)
+			}
+			if res.RecommendedMTU > 0 {
+				fmt.Fprintf(a.Out, "  Recommended tunnel MTU (worst-case overhead %d): %d\n", overheadWorst, res.RecommendedMTU)
+			}
+			if res.TypicalMTU > 0 && res.TypicalMTU != res.RecommendedMTU {
+				fmt.Fprintf(a.Out, "  Typical tunnel MTU (no max CPA, overhead %d):     %d\n", overheadTypical, res.TypicalMTU)
+			}
+			if res.Warning != "" {
+				fmt.Fprintf(a.Out, "  WARNING: %s\n", res.Warning)
+			}
+			if applied {
+				fmt.Fprintf(a.Out, "  Applied MTU=%d to outbound %s/%s\n", appliedMTU, srv.ID, ob.ID)
+			}
+			return nil
+		},
+	}
+	probeMTUCmd.Flags().StringVar(&mtuTarget, "to", "", "Target server ID, IP address, or hostname (defaults to outbound peer or 1.1.1.1)")
+	probeMTUCmd.Flags().StringVar(&mtuOutboundID, "outbound", "", "Optional outbound ID on <id> to compute overhead and target for")
+	probeMTUCmd.Flags().IntVar(&mtuMin, "min", 0, "Minimum MTU to probe (default 576 IPv4 / 1280 IPv6)")
+	probeMTUCmd.Flags().IntVar(&mtuMax, "max", 1500, "Maximum MTU to probe")
+	probeMTUCmd.Flags().BoolVar(&mtuIPv6, "ipv6", false, "Force ICMPv6 DF probing (-6)")
+	probeMTUCmd.Flags().BoolVar(&mtuApply, "apply", false, "Save recommended MTU to --outbound in network.json (validated before write)")
+	probeMTUCmd.Flags().BoolVar(&mtuUseTypical, "use-typical", false, "With --apply, use typical MTU (without max ContentPaddingAddition) instead of worst-case")
+
+	serverCmd.AddCommand(addCmd, listCmd, removeCmd, statusCmd, updatesCmd, rebootCmd, bootstrapKeyCmd, probeMTUCmd)
 	return serverCmd
+}
+
+func outboundHopTypicalOverhead(net *state.Network, ob *state.Outbound) int {
+	return outboundHopOverheadWithCPA(net, ob, false)
+}
+
+func expandCLIPath(p string) (string, error) {
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("resolve home directory for %q: %w", p, err)
+		}
+		if p == "~" {
+			return home, nil
+		}
+		return filepath.Join(home, p[2:]), nil
+	}
+	return p, nil
 }
 
 func selectServers(netState *state.Network, args []string, all bool) ([]*state.Server, error) {
@@ -369,6 +674,7 @@ func redactServersForJSON(servers []state.Server) []state.Server {
 	out := make([]state.Server, len(servers))
 	for i, srv := range servers {
 		cp := srv
+		cp.SSH.Password = crypto.RedactSecret(srv.SSH.Password)
 		if len(srv.Inbounds) > 0 {
 			cp.Inbounds = make([]state.Inbound, len(srv.Inbounds))
 			for j, inb := range srv.Inbounds {

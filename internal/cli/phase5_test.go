@@ -14,6 +14,8 @@ import (
 	"testing"
 
 	"github.com/albrys-klanky/u-vpnet/internal/sshclient"
+	"github.com/albrys-klanky/u-vpnet/internal/state"
+	"github.com/albrys-klanky/u-vpnet/internal/validator"
 )
 
 func TestPhase5WARPAndClientBundleCLI(t *testing.T) {
@@ -141,8 +143,19 @@ func TestPhase5WARPAndClientBundleCLI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("client add-bundle: %v\n%s", err, out)
 	}
-	if !strings.Contains(out, "alice-warp") || !strings.Contains(out, "mtu=1220") || !strings.Contains(out, "mtu=1140") {
-		t.Fatalf("expected cascade MTUs in bundle output:\n%s", out)
+	loadedBundle, err := state.Load(stateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clWarp, _ := loadedBundle.FindClient("alice-warp")
+	clNLDirect, _ := loadedBundle.FindClient("alice-nl-direct")
+	clNLWarp, _ := loadedBundle.FindClient("alice-nl-warp")
+	if clWarp == nil || clNLDirect == nil || clNLWarp == nil {
+		t.Fatalf("missing bundle clients:\n%s", out)
+	}
+	if clWarp.MTU >= 1220 || clWarp.MTU <= clNLDirect.MTU || clNLDirect.MTU != clNLWarp.MTU || clNLWarp.MTU < validator.MinSupportedMTU {
+		t.Fatalf("expected strictly decreasing AWG-aware cascade MTUs (warp < 1220, nl-direct == nl-warp < warp), got warp=%d nl-direct=%d nl-warp=%d\n%s",
+			clWarp.MTU, clNLDirect.MTU, clNLWarp.MTU, out)
 	}
 	for _, name := range []string{"alice-warp.conf", "alice-nl-direct.conf", "alice-nl-warp.conf"} {
 		info, err := os.Stat(filepath.Join(bundleDir, name))

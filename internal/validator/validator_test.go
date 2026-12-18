@@ -104,7 +104,7 @@ func buildValidAcceptanceNetwork(t *testing.T) *state.Network {
 						Port:                2408,
 						PublicKey:           warpPeerPub,
 						AllowedIPs:          []string{"0.0.0.0/0", "::/0"},
-						PersistentKeepalive: 25,
+						PersistentKeepalive: "25",
 						Reserved:            []uint8{225, 243, 217},
 					},
 					AWGClient: &state.AWGClientConfig{
@@ -129,7 +129,7 @@ func buildValidAcceptanceNetwork(t *testing.T) *state.Network {
 					PrivateKey:          linkDirectPriv,
 					PublicKey:           linkDirectPub,
 					Address:             []string{"10.20.0.2/32"},
-					PersistentKeepalive: 25,
+					PersistentKeepalive: "25",
 				},
 				{
 					ID:                  "link-nl-warp",
@@ -142,7 +142,7 @@ func buildValidAcceptanceNetwork(t *testing.T) *state.Network {
 					PrivateKey:          linkWarpPriv,
 					PublicKey:           linkWarpPub,
 					Address:             []string{"10.20.0.3/32"},
-					PersistentKeepalive: 25,
+					PersistentKeepalive: "25",
 				},
 			},
 			Routes: []state.Route{
@@ -187,7 +187,7 @@ func buildValidAcceptanceNetwork(t *testing.T) *state.Network {
 						Port:                2408,
 						PublicKey:           warpPeerPub,
 						AllowedIPs:          []string{"0.0.0.0/0", "::/0"},
-						PersistentKeepalive: 25,
+						PersistentKeepalive: "25",
 						Reserved:            []uint8{225, 243, 217},
 					},
 					WARPMeta: &state.WARPMeta{
@@ -405,6 +405,215 @@ func TestValidateSSHProxyJumpAndInlineKey(t *testing.T) {
 		res := Validate(net)
 		if !res.HasErrors() || !strings.Contains(res.Err().Error(), "file path") {
 			t.Fatalf("expected inline private key error, got: %v", res.Err())
+		}
+	})
+}
+
+func TestValidateAmneziaPremiumLargeS1ToS4AndBounds(t *testing.T) {
+	t.Run("accepts real Amnezia Premium S1..S4 values > 1000", func(t *testing.T) {
+		net := buildValidAcceptanceNetwork(t)
+		net.Servers[0].Inbounds[0].AWG.S1 = 1131
+		net.Servers[0].Inbounds[0].AWG.S2 = 1232
+		net.Servers[0].Inbounds[0].AWG.S3 = 1004
+		net.Servers[0].Inbounds[0].AWG.S4 = 12
+		net.Servers[0].Inbounds[0].AWG.RandomTrailers = false
+		res := Validate(net)
+		if res.HasErrors() {
+			t.Fatalf("expected Amnezia Premium S1=1131/S2=1232/S3=1004/S4=12 to pass, got: %v", res.Err())
+		}
+	})
+
+	bounds := []struct {
+		name   string
+		mutate func(a *state.AWGServerConfig)
+		want   string
+	}{
+		{"S1 exceeds MaxAWGS1", func(a *state.AWGServerConfig) { a.S1 = MaxAWGS1 + 1 }, "exceeds u-sing-box initiation packet limit"},
+		{"S2 exceeds MaxAWGS2", func(a *state.AWGServerConfig) { a.S2 = MaxAWGS2 + 1 }, "exceeds u-sing-box response packet limit"},
+		{"S3 exceeds MaxAWGS3", func(a *state.AWGServerConfig) { a.S3 = MaxAWGS3 + 1 }, "exceeds u-sing-box cookie reply packet limit"},
+		{"S4 exceeds MaxAWGS4", func(a *state.AWGServerConfig) { a.S4 = MaxAWGS4 + 1 }, "exceeds transport packet padding limit"},
+		{"negative S1", func(a *state.AWGServerConfig) { a.S1 = -1 }, "S1..S4 must be non-negative"},
+	}
+	for _, tc := range bounds {
+		t.Run(tc.name, func(t *testing.T) {
+			net := buildValidAcceptanceNetwork(t)
+			net.Servers[0].Inbounds[0].AWG.RandomTrailers = false
+			tc.mutate(net.Servers[0].Inbounds[0].AWG)
+			res := Validate(net)
+			if !res.HasErrors() || !strings.Contains(res.Err().Error(), tc.want) {
+				t.Fatalf("expected %q error, got: %v", tc.want, res.Err())
+			}
+		})
+	}
+}
+
+func TestValidatePersistentKeepaliveRange(t *testing.T) {
+	t.Run("accepts range 25-35", func(t *testing.T) {
+		net := buildValidAcceptanceNetwork(t)
+		net.Servers[0].Outbounds[0].Peer.PersistentKeepalive = "25-35"
+		net.Servers[0].Outbounds[1].PersistentKeepalive = "20-30"
+		net.Servers[0].Inbounds[0].AWG.ClientDefaults.PersistentKeepalive = "25-35"
+		res := Validate(net)
+		if res.HasErrors() {
+			t.Fatalf("expected range persistent_keepalive to pass, got: %v", res.Err())
+		}
+	})
+
+	for _, bad := range []state.Uint16Range{"35-25", "70000", "abc", "(off)"} {
+		t.Run("rejects "+string(bad), func(t *testing.T) {
+			net := buildValidAcceptanceNetwork(t)
+			net.Servers[0].Outbounds[0].Peer.PersistentKeepalive = bad
+			res := Validate(net)
+			if !res.HasErrors() || !strings.Contains(res.Err().Error(), "persistent_keepalive") {
+				t.Fatalf("expected persistent_keepalive error for %q, got: %v", bad, res.Err())
+			}
+		})
+	}
+}
+
+func TestValidateCascadeMTUHeadroomWarningAndLowMTU(t *testing.T) {
+	t.Run("warns when detour MTU headroom is below WireGuard + AWG overhead", func(t *testing.T) {
+		net := buildValidAcceptanceNetwork(t)
+		// ru-warp is 1280; set target nl-awg-in MTU to 1240 so link-nl-direct=1240 isolates the headroom warning (<60).
+		net.Servers[1].Inbounds[0].MTU = 1240
+		net.Servers[0].Outbounds[1].MTU = 1240
+		res := Validate(net)
+		if res.HasErrors() {
+			t.Fatalf("expected warning only, got errors: %v", res.Err())
+		}
+		if len(res.Warnings()) == 0 || !strings.Contains(res.Warnings()[0].Message, "recommended >= 60 bytes for WireGuard/AWG overhead") {
+			t.Fatalf("expected MTU headroom warning, got: %+v", res.Warnings())
+		}
+	})
+
+	t.Run("accepts deep-chain MTU down to 576 and rejects 575", func(t *testing.T) {
+		net := buildValidAcceptanceNetwork(t)
+		net.Clients[2].MTU = 576
+		if res := Validate(net); res.HasErrors() {
+			t.Fatalf("expected MTU 576 to be accepted, got: %v", res.Err())
+		}
+		net.Clients[2].MTU = 575
+		if res := Validate(net); !res.HasErrors() {
+			t.Fatal("expected MTU 575 to be rejected")
+		}
+	})
+}
+
+func TestValidateDualStackIPv6(t *testing.T) {
+	t.Run("accepts valid dual-stack inbound, server_link, and client", func(t *testing.T) {
+		net := buildValidAcceptanceNetwork(t)
+		net.Servers[0].Inbounds[0].SubnetV6 = "fd00:10:10::/64"
+		net.Servers[0].Inbounds[0].AddressV6 = "fd00:10:10::1/64"
+		net.Servers[1].Inbounds[0].SubnetV6 = "fd00:10:20::/64"
+		net.Servers[1].Inbounds[0].AddressV6 = "fd00:10:20::1/64"
+		net.Servers[0].Outbounds[1].Address = append(net.Servers[0].Outbounds[1].Address, "fd00:10:20::2/128")
+		net.Servers[0].Outbounds[2].Address = append(net.Servers[0].Outbounds[2].Address, "fd00:10:20::3/128")
+		net.Clients[0].AddressV6 = "fd00:10:10::2/128"
+		net.Clients[1].AddressV6 = "fd00:10:10::3/128"
+		net.Clients[2].AddressV6 = "fd00:10:10::4/128"
+		res := Validate(net)
+		if res.HasErrors() {
+			t.Fatalf("expected valid dual-stack network, got: %v", res.Err())
+		}
+	})
+
+	t.Run("rejects overlapping IPv6 subnets", func(t *testing.T) {
+		net := buildValidAcceptanceNetwork(t)
+		priv, pub := mustKeyPair(t)
+		net.Servers[0].Inbounds[0].SubnetV6 = "fd00:10:10::/64"
+		net.Servers[0].Inbounds[0].AddressV6 = "fd00:10:10::1/64"
+		net.Servers[0].Inbounds = append(net.Servers[0].Inbounds, state.Inbound{
+			ID:              "ru-awg-in-2",
+			ObfuscationMode: state.ObfuscationPlain,
+			ListenPort:      51821,
+			Subnet:          "10.30.0.0/24",
+			Address:         "10.30.0.1/24",
+			SubnetV6:        "fd00:10:10::/64",
+			AddressV6:       "fd00:10:10::1/64",
+			MTU:             1280,
+			PrivateKey:      priv,
+			PublicKey:       pub,
+		})
+		res := Validate(net)
+		if !res.HasErrors() || !strings.Contains(res.Err().Error(), "overlaps") {
+			t.Fatalf("expected overlapping IPv6 subnet error, got: %v", res.Err())
+		}
+	})
+
+	t.Run("rejects client address_v6 when inbound has no subnet_v6", func(t *testing.T) {
+		net := buildValidAcceptanceNetwork(t)
+		net.Clients[0].AddressV6 = "fd00:10:10::2/128"
+		res := Validate(net)
+		if !res.HasErrors() || !strings.Contains(res.Err().Error(), "to configure subnet_v6") {
+			t.Fatalf("expected configure subnet_v6 error, got: %v", res.Err())
+		}
+	})
+
+	t.Run("rejects duplicate client address_v6", func(t *testing.T) {
+		net := buildValidAcceptanceNetwork(t)
+		net.Servers[0].Inbounds[0].SubnetV6 = "fd00:10:10::/64"
+		net.Servers[0].Inbounds[0].AddressV6 = "fd00:10:10::1/64"
+		net.Clients[0].AddressV6 = "fd00:10:10::2/128"
+		net.Clients[1].AddressV6 = "fd00:10:10::2/128"
+		res := Validate(net)
+		if !res.HasErrors() || !strings.Contains(res.Err().Error(), "already assigned") {
+			t.Fatalf("expected duplicate IPv6 already assigned error, got: %v", res.Err())
+		}
+	})
+
+	t.Run("rejects out-of-subnet client address_v6", func(t *testing.T) {
+		net := buildValidAcceptanceNetwork(t)
+		net.Servers[0].Inbounds[0].SubnetV6 = "fd00:10:10::/64"
+		net.Servers[0].Inbounds[0].AddressV6 = "fd00:10:10::1/64"
+		net.Clients[0].AddressV6 = "fd00:99:99::2/128"
+		res := Validate(net)
+		if !res.HasErrors() || !strings.Contains(res.Err().Error(), "outside inbound subnet_v6") {
+			t.Fatalf("expected outside subnet_v6 error, got: %v", res.Err())
+		}
+	})
+}
+
+func TestValidateServerLinkAddressAndIPv4MappedIPv6(t *testing.T) {
+	t.Run("rejects malformed server_link address[1]", func(t *testing.T) {
+		net := buildValidAcceptanceNetwork(t)
+		net.Servers[0].Outbounds[1].Address = append(net.Servers[0].Outbounds[1].Address, "not-a-cidr")
+		res := Validate(net)
+		if !res.HasErrors() || !strings.Contains(res.Err().Error(), "invalid CIDR") {
+			t.Fatalf("expected invalid CIDR error, got: %v", res.Err())
+		}
+		net.Servers[1].Inbounds[0].SubnetV6 = "fd00:10:20::/64"
+		net.Servers[1].Inbounds[0].AddressV6 = "fd00:10:20::1/64"
+		res = Validate(net)
+		if !res.HasErrors() || !strings.Contains(res.Err().Error(), "must be a valid IPv6 /128") {
+			t.Fatalf("expected valid IPv6 /128 error, got: %v", res.Err())
+		}
+	})
+
+	t.Run("rejects more than 2 addresses on server_link", func(t *testing.T) {
+		net := buildValidAcceptanceNetwork(t)
+		net.Servers[1].Inbounds[0].SubnetV6 = "fd00:10:20::/64"
+		net.Servers[1].Inbounds[0].AddressV6 = "fd00:10:20::1/64"
+		net.Servers[0].Outbounds[1].Address = append(net.Servers[0].Outbounds[1].Address, "fd00:10:20::2/128", "fd00:10:20::99/128")
+		res := Validate(net)
+		if !res.HasErrors() || !strings.Contains(res.Err().Error(), "at most 2 addresses") {
+			t.Fatalf("expected at most 2 addresses error, got: %v", res.Err())
+		}
+	})
+
+	t.Run("rejects IPv4-mapped IPv6 prefixes", func(t *testing.T) {
+		net := buildValidAcceptanceNetwork(t)
+		net.Servers[0].Inbounds[0].SubnetV6 = "::ffff:10.0.0.0/120"
+		net.Servers[0].Inbounds[0].AddressV6 = "::ffff:10.0.0.1/120"
+		net.Clients[0].AddressV6 = "::ffff:10.0.0.2/128"
+		res := Validate(net)
+		if !res.HasErrors() {
+			t.Fatal("expected IPv4-mapped IPv6 prefixes to be rejected")
+		}
+		errMsg := res.Err().Error()
+		for _, want := range []string{"subnet_v6", "address_v6"} {
+			if !strings.Contains(errMsg, want) {
+				t.Fatalf("expected %s error for IPv4-mapped IPv6, got:\n%s", want, errMsg)
+			}
 		}
 	})
 }

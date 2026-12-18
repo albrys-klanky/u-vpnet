@@ -33,7 +33,11 @@ func RenderClientConf(netState *state.Network, clientID string) (string, error) 
 	var sb strings.Builder
 	sb.WriteString("[Interface]\n")
 	fmt.Fprintf(&sb, "PrivateKey = %s\n", cl.PrivateKey)
-	fmt.Fprintf(&sb, "Address = %s\n", cl.Address)
+	if cl.AddressV6 != "" {
+		fmt.Fprintf(&sb, "Address = %s, %s\n", cl.Address, cl.AddressV6)
+	} else {
+		fmt.Fprintf(&sb, "Address = %s\n", cl.Address)
+	}
 	if len(netState.Defaults.DNS) > 0 {
 		fmt.Fprintf(&sb, "DNS = %s\n", strings.Join(netState.Defaults.DNS, ", "))
 	}
@@ -119,7 +123,11 @@ func RenderClientConf(netState *state.Network, clientID string) (string, error) 
 	endpoint := net.JoinHostPort(srv.Host, strconv.Itoa(inb.ListenPort))
 	fmt.Fprintf(&sb, "Endpoint = %s\n", endpoint)
 	sb.WriteString("AllowedIPs = 0.0.0.0/0, ::/0\n")
-	sb.WriteString("PersistentKeepalive = 25\n")
+	keepalive := state.Uint16Range("25")
+	if inb.AWG != nil && inb.AWG.ClientDefaults != nil && !inb.AWG.ClientDefaults.PersistentKeepalive.IsZero() {
+		keepalive = inb.AWG.ClientDefaults.PersistentKeepalive
+	}
+	fmt.Fprintf(&sb, "PersistentKeepalive = %s\n", keepalive.String())
 
 	return sb.String(), nil
 }

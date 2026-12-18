@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/albrys-klanky/u-vpnet/internal/sshclient"
+	"golang.org/x/crypto/ssh"
 )
 
 // ServerProbe describes OS and platform facts gathered from a target server.
@@ -86,6 +87,40 @@ fi`
 	p.IsUbuntuLTS = strings.EqualFold(p.OSID, "ubuntu") &&
 		(strings.Contains(strings.ToUpper(p.OSPrettyName), "LTS") || isUbuntuLTSVersion(p.OSVersion))
 	return p, nil
+}
+
+// BootstrapSSHKey validates an OpenSSH public key locally and installs it idempotently
+// into the remote user's ~/.ssh/authorized_keys with strict 0700/0600 permissions.
+// It never modifies /etc/ssh/sshd_config and creates no temporary files.
+func BootstrapSSHKey(ctx context.Context, r sshclient.Runner, pubKeyRaw []byte) (string, error) {
+	pubKey, comment, _, _, err := ssh.ParseAuthorizedKey(pubKeyRaw)
+	if err != nil {
+		return "", fmt.Errorf("invalid SSH public key: %w", err)
+	}
+	line := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pubKey)))
+	if comment != "" && !strings.ContainsAny(comment, "\r\n") {
+		line = line + " " + strings.TrimSpace(comment)
+	}
+	fp := ssh.FingerprintSHA256(pubKey)
+
+	script := fmt.Sprintf(`set -e
+umask 077
+mkdir -p "$HOME/.ssh"
+chmod 700 "$HOME/.ssh"
+touch "$HOME/.ssh/authorized_keys"
+chmod 600 "$HOME/.ssh/authorized_keys"
+KEY=%s
+if ! grep -qxF -- "$KEY" "$HOME/.ssh/authorized_keys"; then
+  if [ -s "$HOME/.ssh/authorized_keys" ] && [ -n "$(tail -c1 "$HOME/.ssh/authorized_keys")" ]; then
+    printf '\n' >> "$HOME/.ssh/authorized_keys"
+  fi
+  printf '%%s\n' "$KEY" >> "$HOME/.ssh/authorized_keys"
+fi`, sshclient.ShellQuote(line))
+
+	if _, err := r.Run(ctx, script); err != nil {
+		return "", fmt.Errorf("install SSH public key on %s: %w", r.Host(), err)
+	}
+	return fp, nil
 }
 
 func isUbuntuLTSVersion(ver string) bool {

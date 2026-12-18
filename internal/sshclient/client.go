@@ -56,8 +56,11 @@ type JumpResolver func(jumpRef string) (host string, cfg state.SSHConfig, err er
 
 // DialOptions configures SSH connection behavior.
 type DialOptions struct {
-	Timeout      time.Duration
-	JumpResolver JumpResolver
+	Timeout          time.Duration
+	JumpResolver     JumpResolver
+	ServerID         string // optional server ID for resolving UVPNET_SSH_PASSWORD_<SANITIZED_ID>
+	Password         string // optional runtime password override (e.g. from --ask-pass)
+	PasswordResolver func(serverID, user, host string, cfg state.SSHConfig) (string, error)
 }
 
 // Client is a live SSH/SFTP session pinned to a verified SHA-256 host key.
@@ -67,9 +70,55 @@ type Client struct {
 	sshClient   *ssh.Client
 	jumpClients []*ssh.Client
 	agentConn   net.Conn
+	sudoPass    []byte
 }
 
 var _ Runner = (*Client)(nil)
+
+// SSHPasswordEnvVar returns the per-server environment variable name
+// (e.g. "ru-vps" -> "UVPNET_SSH_PASSWORD_RU_VPS").
+func SSHPasswordEnvVar(serverID string) string {
+	if strings.TrimSpace(serverID) == "" {
+		return ""
+	}
+	var sb strings.Builder
+	sb.WriteString("UVPNET_SSH_PASSWORD_")
+	for i := 0; i < len(serverID); i++ {
+		c := serverID[i]
+		switch {
+		case c >= 'a' && c <= 'z':
+			sb.WriteByte(c - ('a' - 'A'))
+		case (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'):
+			sb.WriteByte(c)
+		default:
+			sb.WriteByte('_')
+		}
+	}
+	return sb.String()
+}
+
+func resolveSSHPassword(serverID, user, host string, cfg state.SSHConfig, opts DialOptions, isTargetHop bool) (string, error) {
+	if isTargetHop && opts.Password != "" {
+		return opts.Password, nil
+	}
+	if envName := SSHPasswordEnvVar(serverID); envName != "" {
+		if v := os.Getenv(envName); v != "" {
+			return v, nil
+		}
+	}
+	if isTargetHop {
+		if v := os.Getenv("UVPNET_SSH_PASSWORD"); v != "" {
+			return v, nil
+		}
+	}
+	if cfg.Password != "" {
+		return cfg.Password, nil
+	}
+	if opts.PasswordResolver != nil {
+		return opts.PasswordResolver(serverID, user, host, cfg)
+	}
+	return "", nil
+}
 
 // PinnedHostKeyCallback returns an ssh.HostKeyCallback that strictly enforces the exact
 // OpenSSH SHA-256 fingerprint (format "SHA256:<unpadded-base64>") using constant-time comparison.
@@ -129,7 +178,12 @@ func dialRecursive(ctx context.Context, host string, cfg state.SSHConfig, opts D
 		return nil, err
 	}
 
-	authMethods, agentConn, err := buildAuthMethods(cfg.KeyPath)
+	password, err := resolveSSHPassword(opts.ServerID, cfg.User, host, cfg, opts, depth == 0)
+	if err != nil {
+		return nil, err
+	}
+
+	authMethods, agentConn, err := buildAuthMethods(cfg.KeyPath, password)
 	if err != nil {
 		return nil, err
 	}
@@ -167,7 +221,10 @@ func dialRecursive(ctx context.Context, host string, cfg state.SSHConfig, opts D
 		if err != nil {
 			return nil, fmt.Errorf("resolve proxy_jump %q: %w", cfg.ProxyJump, err)
 		}
-		jump, err := dialRecursive(ctx, jHost, jCfg, opts, depth+1)
+		jumpOpts := opts
+		jumpOpts.ServerID = cfg.ProxyJump
+		jumpOpts.Password = ""
+		jump, err := dialRecursive(ctx, jHost, jCfg, jumpOpts, depth+1)
 		if err != nil {
 			return nil, fmt.Errorf("connect proxy_jump %q: %w", cfg.ProxyJump, err)
 		}
@@ -176,6 +233,7 @@ func dialRecursive(ctx context.Context, host string, cfg state.SSHConfig, opts D
 		if jump.agentConn != nil {
 			_ = jump.agentConn.Close()
 		}
+		zeroBytes(jump.sudoPass)
 
 		rawConn, err = dialViaJump(ctx, jump.sshClient, targetAddr, timeout)
 		if err != nil {
@@ -212,6 +270,10 @@ func dialRecursive(ctx context.Context, host string, cfg state.SSHConfig, opts D
 	}
 	_ = rawConn.SetDeadline(time.Time{})
 
+	var sudoPass []byte
+	if password != "" {
+		sudoPass = []byte(password)
+	}
 	cleanupAgent = false
 	return &Client{
 		host:        host,
@@ -219,6 +281,7 @@ func dialRecursive(ctx context.Context, host string, cfg state.SSHConfig, opts D
 		sshClient:   ssh.NewClient(ncc, chans, reqs),
 		jumpClients: jumpClients,
 		agentConn:   agentConn,
+		sudoPass:    sudoPass,
 	}, nil
 }
 
@@ -295,7 +358,7 @@ func dialViaSOCKS5(ctx context.Context, proxyAddr, targetAddr string, timeout ti
 	return socksDialer.Dial("tcp", targetAddr)
 }
 
-func buildAuthMethods(keyPath string) ([]ssh.AuthMethod, net.Conn, error) {
+func buildAuthMethods(keyPath, password string) ([]ssh.AuthMethod, net.Conn, error) {
 	var methods []ssh.AuthMethod
 	var agentConn net.Conn
 
@@ -323,9 +386,7 @@ func buildAuthMethods(keyPath string) ([]ssh.AuthMethod, net.Conn, error) {
 			return nil, nil, fmt.Errorf("read SSH private key %q: %w", expanded, err)
 		}
 		signer, err := parsePrivateKey(keyBytes)
-		for i := range keyBytes {
-			keyBytes[i] = 0
-		}
+		zeroBytes(keyBytes)
 		if err != nil {
 			if agentConn != nil {
 				_ = agentConn.Close()
@@ -335,10 +396,32 @@ func buildAuthMethods(keyPath string) ([]ssh.AuthMethod, net.Conn, error) {
 		methods = append(methods, ssh.PublicKeys(signer))
 	}
 
+	if password != "" {
+		pw := password
+		methods = append(methods,
+			ssh.Password(pw),
+			ssh.KeyboardInteractive(func(user, instruction string, questions []string, echos []bool) ([]string, error) {
+				if len(questions) == 0 {
+					return []string{}, nil
+				}
+				if len(questions) != 1 || len(echos) != 1 || echos[0] {
+					return nil, errors.New("refusing to send SSH password to multi-question or echoed keyboard-interactive prompt")
+				}
+				return []string{pw}, nil
+			}),
+		)
+	}
+
 	if len(methods) == 0 {
-		return nil, nil, errors.New("no SSH authentication methods available: set ssh.key_path or SSH_AUTH_SOCK")
+		return nil, nil, errors.New("no SSH authentication methods available: set ssh.key_path, ssh.password, SSH_AUTH_SOCK, UVPNET_SSH_PASSWORD, or pass --ask-pass")
 	}
 	return methods, agentConn, nil
+}
+
+func zeroBytes(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
 }
 
 func parsePrivateKey(keyBytes []byte) (ssh.Signer, error) {
@@ -402,6 +485,10 @@ func (b *syncBuffer) String() string {
 // Run executes a remote command over SSH and returns stdout, stderr, and exit code.
 // Non-zero exit codes populate ExecResult.ExitCode and also return a descriptive error.
 func (c *Client) Run(ctx context.Context, cmd string) (*ExecResult, error) {
+	return c.runWithStdin(ctx, cmd, nil)
+}
+
+func (c *Client) runWithStdin(ctx context.Context, cmd string, stdinData []byte) (*ExecResult, error) {
 	sess, err := c.sshClient.NewSession()
 	if err != nil {
 		return nil, fmt.Errorf("open SSH session: %w", err)
@@ -411,11 +498,37 @@ func (c *Client) Run(ctx context.Context, cmd string) (*ExecResult, error) {
 	var stdout, stderr syncBuffer
 	sess.Stdout = &stdout
 	sess.Stderr = &stderr
+	var stdinDone chan struct{}
+	if stdinData != nil {
+		stdinPipe, err := sess.StdinPipe()
+		if err != nil {
+			return nil, fmt.Errorf("open SSH stdin pipe: %w", err)
+		}
+		stdinDone = make(chan struct{})
+		go func() {
+			defer close(stdinDone)
+			_, _ = stdinPipe.Write(stdinData)
+			_ = stdinPipe.Close()
+		}()
+	}
 
 	done := make(chan error, 1)
 	go func() {
 		done <- sess.Run(cmd)
 	}()
+	if stdinDone != nil {
+		defer func() {
+			_ = sess.Close()
+			<-stdinDone
+		}()
+	}
+
+	redact := func(s string) string {
+		if len(c.sudoPass) == 0 || s == "" {
+			return s
+		}
+		return strings.ReplaceAll(s, string(c.sudoPass), "<redacted>")
+	}
 
 	select {
 	case <-ctx.Done():
@@ -427,14 +540,14 @@ func (c *Client) Run(ctx context.Context, cmd string) (*ExecResult, error) {
 		case <-time.After(2 * time.Second):
 		}
 		return &ExecResult{
-			Stdout:   stdout.String(),
-			Stderr:   stderr.String(),
+			Stdout:   redact(stdout.String()),
+			Stderr:   redact(stderr.String()),
 			ExitCode: -1,
 		}, ctx.Err()
 	case err := <-done:
 		res := &ExecResult{
-			Stdout:   stdout.String(),
-			Stderr:   stderr.String(),
+			Stdout:   redact(stdout.String()),
+			Stderr:   redact(stderr.String()),
 			ExitCode: 0,
 		}
 		if err != nil {
@@ -451,10 +564,20 @@ func (c *Client) Run(ctx context.Context, cmd string) (*ExecResult, error) {
 }
 
 // RunSudo runs a command with root privileges. If the SSH user is already root,
-// it runs directly; otherwise it wraps the command with non-interactive `sudo -n -- sh -c`.
+// it runs directly. If an SSH password was provided for a non-root user, it feeds
+// the password via stdin to `sudo -S -p ” -- sh -c` (never in argv or logs);
+// otherwise it runs non-interactive `sudo -n -- sh -c`.
 func (c *Client) RunSudo(ctx context.Context, cmd string) (*ExecResult, error) {
 	if c.user == "root" {
 		return c.Run(ctx, cmd)
+	}
+	if len(c.sudoPass) > 0 {
+		wrapped := "sudo -S -p '' -- sh -c " + ShellQuote(cmd)
+		stdinBuf := make([]byte, len(c.sudoPass)+1)
+		copy(stdinBuf, c.sudoPass)
+		stdinBuf[len(c.sudoPass)] = '\n'
+		defer zeroBytes(stdinBuf)
+		return c.runWithStdin(ctx, wrapped, stdinBuf)
 	}
 	wrapped := "sudo -n -- sh -c " + ShellQuote(cmd)
 	return c.Run(ctx, wrapped)
@@ -587,8 +710,10 @@ func (c *Client) DialContext(ctx context.Context, network, addr string) (net.Con
 	}
 }
 
-// Close closes the SSH client, any jump clients, and any ssh-agent socket.
+// Close closes the SSH client, any jump clients, any ssh-agent socket, and zeros any cached sudo password.
 func (c *Client) Close() error {
+	zeroBytes(c.sudoPass)
+	c.sudoPass = nil
 	var firstErr error
 	if c.sshClient != nil {
 		if err := c.sshClient.Close(); err != nil && firstErr == nil {
