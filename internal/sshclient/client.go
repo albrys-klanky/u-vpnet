@@ -494,14 +494,30 @@ func (c *Client) runWithStdin(ctx context.Context, cmd string, stdinData []byte)
 	var stdout, stderr syncBuffer
 	sess.Stdout = &stdout
 	sess.Stderr = &stderr
+	var stdinDone chan struct{}
 	if stdinData != nil {
-		sess.Stdin = bytes.NewReader(stdinData)
+		stdinPipe, err := sess.StdinPipe()
+		if err != nil {
+			return nil, fmt.Errorf("open SSH stdin pipe: %w", err)
+		}
+		stdinDone = make(chan struct{})
+		go func() {
+			defer close(stdinDone)
+			_, _ = stdinPipe.Write(stdinData)
+			_ = stdinPipe.Close()
+		}()
 	}
 
 	done := make(chan error, 1)
 	go func() {
 		done <- sess.Run(cmd)
 	}()
+	if stdinDone != nil {
+		defer func() {
+			_ = sess.Close()
+			<-stdinDone
+		}()
+	}
 
 	redact := func(s string) string {
 		if len(c.sudoPass) == 0 || s == "" {

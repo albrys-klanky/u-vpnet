@@ -135,6 +135,7 @@ u-vpnet server status --all
 u-vpnet server updates check --all
 u-vpnet server updates apply ru-vps --auto-reboot
 u-vpnet server reboot nl-vps --wait-timeout 5m
+u-vpnet server probe-mtu ru-vps --outbound link-nl-direct --apply   # optional DF-ping Path MTU discovery
 ```
 
 ---

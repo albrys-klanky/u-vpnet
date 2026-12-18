@@ -276,9 +276,13 @@ func (m *MockServer) handleSession(ch ssh.Channel, requests <-chan *ssh.Request)
 			m.mu.Unlock()
 
 			stdout, stderr, code := "", "", 0
-			if sh != nil && strings.HasPrefix(cmd, "sudo -S ") {
+			if strings.HasPrefix(cmd, "sudo -S ") {
 				inBytes, _ := io.ReadAll(io.LimitReader(ch, 4096))
-				stdout, stderr, code = sh(cmd, string(inBytes))
+				if sh != nil {
+					stdout, stderr, code = sh(cmd, string(inBytes))
+				} else if h != nil {
+					stdout, stderr, code = h(cmd)
+				}
 			} else if h != nil {
 				stdout, stderr, code = h(cmd)
 			}
@@ -291,6 +295,7 @@ func (m *MockServer) handleSession(ch ssh.Channel, requests <-chan *ssh.Request)
 			var status [4]byte
 			binary.BigEndian.PutUint32(status[:], uint32(code))
 			_, _ = ch.SendRequest("exit-status", false, status[:])
+			_ = ch.CloseWrite()
 			return
 
 		case "subsystem":

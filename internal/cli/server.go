@@ -12,6 +12,7 @@ import (
 	"github.com/albrys-klanky/u-vpnet/internal/ops"
 	"github.com/albrys-klanky/u-vpnet/internal/sshclient"
 	"github.com/albrys-klanky/u-vpnet/internal/state"
+	"github.com/albrys-klanky/u-vpnet/internal/validator"
 	"github.com/spf13/cobra"
 )
 
@@ -433,8 +434,189 @@ func (a *App) newServerCmd() *cobra.Command {
 	bootstrapKeyCmd.Flags().BoolVar(&clearPassword, "clear-password", false, "Clear any stored ssh.password in network.json after installing the key")
 	_ = bootstrapKeyCmd.MarkFlagRequired("pub-key")
 
-	serverCmd.AddCommand(addCmd, listCmd, removeCmd, statusCmd, updatesCmd, rebootCmd, bootstrapKeyCmd)
+	// server probe-mtu
+	var mtuTarget, mtuOutboundID string
+	var mtuMin, mtuMax int
+	var mtuIPv6, mtuApply, mtuUseTypical bool
+	probeMTUCmd := &cobra.Command{
+		Use:   "probe-mtu <id>",
+		Short: "Actively measure Path MTU from a server using DF ping and optionally apply tunnel MTU",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			serverID := args[0]
+			netState, err := a.loadState()
+			if err != nil {
+				return err
+			}
+			srv, _ := netState.FindServer(serverID)
+			if srv == nil {
+				return fmt.Errorf("server %q not found", serverID)
+			}
+			if mtuApply && mtuOutboundID == "" {
+				return fmt.Errorf("--apply requires --outbound <id>")
+			}
+			if mtuUseTypical && !mtuApply {
+				return fmt.Errorf("--use-typical requires --apply")
+			}
+
+			var ob *state.Outbound
+			target := strings.TrimSpace(mtuTarget)
+			if mtuOutboundID != "" {
+				ob, _ = srv.FindOutbound(mtuOutboundID)
+				if ob == nil {
+					return fmt.Errorf("outbound %q not found on server %q", mtuOutboundID, srv.ID)
+				}
+				if target == "" {
+					if ob.Kind == state.OutboundKindServerLink {
+						tSrv, _ := netState.FindServer(ob.TargetServerID)
+						if tSrv == nil {
+							return fmt.Errorf("target server %q for outbound %q not found", ob.TargetServerID, ob.ID)
+						}
+						target = tSrv.Host
+					} else if ob.Peer != nil && ob.Peer.Address != "" {
+						target = ob.Peer.Address
+					}
+				}
+			}
+			if target == "" {
+				if mtuIPv6 {
+					target = "2606:4700:4700::1111"
+				} else {
+					target = "1.1.1.1"
+				}
+			} else if tSrv, _ := netState.FindServer(target); tSrv != nil {
+				target = tSrv.Host
+			}
+
+			overheadWorst := validator.WireGuardBaseOverhead
+			overheadTypical := validator.WireGuardBaseOverhead
+			if ob != nil {
+				overheadWorst = outboundHopOverhead(netState, ob)
+				overheadTypical = outboundHopTypicalOverhead(netState, ob)
+			}
+
+			ctx, cancel := context.WithTimeout(cmd.Context(), 45*time.Second)
+			defer cancel()
+
+			r, err := a.dialServer(ctx, netState, srv)
+			if err != nil {
+				return fmt.Errorf("connect %q: %w", srv.ID, err)
+			}
+			defer r.Close()
+
+			res, err := ops.ProbePathMTU(ctx, r, target, ops.MTUProbeOptions{
+				IPv6:            mtuIPv6,
+				MinMTU:          mtuMin,
+				MaxMTU:          mtuMax,
+				OverheadWorst:   overheadWorst,
+				OverheadTypical: overheadTypical,
+			})
+			if err != nil {
+				return err
+			}
+
+			// If outbound detours through another tunnel, cap recommendation below the parent tunnel MTU.
+			if ob != nil && ob.Detour != "" {
+				if parentOB, _ := srv.FindOutbound(ob.Detour); parentOB != nil && parentOB.MTU > 0 {
+					capWorst := parentOB.MTU - overheadWorst
+					if res.RecommendedMTU > 0 && capWorst < res.RecommendedMTU {
+						res.RecommendedMTU = capWorst
+					}
+					capTyp := parentOB.MTU - overheadTypical
+					if res.TypicalMTU > 0 && capTyp < res.TypicalMTU {
+						res.TypicalMTU = capTyp
+					}
+				}
+			}
+
+			applied := false
+			appliedMTU := 0
+			if mtuApply && ob != nil {
+				chosen := res.RecommendedMTU
+				if mtuUseTypical && res.TypicalMTU > 0 {
+					chosen = res.TypicalMTU
+				}
+				if chosen < validator.MinSupportedMTU {
+					return fmt.Errorf("measured MTU %d is too low to apply safely (minimum %d)", chosen, validator.MinSupportedMTU)
+				}
+				ob.MTU = chosen
+				if err := a.saveState(netState); err != nil {
+					return err
+				}
+				applied = true
+				appliedMTU = chosen
+			}
+
+			if a.JSONOutput {
+				payload := map[string]any{
+					"server_id":        srv.ID,
+					"target_host":      res.TargetHost,
+					"family":           res.Family,
+					"path_mtu":         res.PathMTU,
+					"probes":           res.Probes,
+					"overhead_worst":   overheadWorst,
+					"overhead_typical": overheadTypical,
+					"recommended_mtu":  res.RecommendedMTU,
+					"typical_mtu":      res.TypicalMTU,
+					"applied":          applied,
+				}
+				if ob != nil {
+					payload["outbound_id"] = ob.ID
+				}
+				if applied {
+					payload["applied_mtu"] = appliedMTU
+				}
+				if res.Warning != "" {
+					payload["warning"] = res.Warning
+				}
+				return a.writeJSON(payload)
+			}
+
+			fmt.Fprintf(a.Out, "Path MTU from %s -> %s (%s): %d bytes (%d probes)\n",
+				srv.ID, res.TargetHost, res.Family, res.PathMTU, res.Probes)
+			if res.RecommendedMTU > 0 {
+				fmt.Fprintf(a.Out, "  Recommended tunnel MTU (worst-case overhead %d): %d\n", overheadWorst, res.RecommendedMTU)
+			}
+			if res.TypicalMTU > 0 && res.TypicalMTU != res.RecommendedMTU {
+				fmt.Fprintf(a.Out, "  Typical tunnel MTU (no max CPA, overhead %d):     %d\n", overheadTypical, res.TypicalMTU)
+			}
+			if res.Warning != "" {
+				fmt.Fprintf(a.Out, "  WARNING: %s\n", res.Warning)
+			}
+			if applied {
+				fmt.Fprintf(a.Out, "  Applied MTU=%d to outbound %s/%s\n", appliedMTU, srv.ID, ob.ID)
+			}
+			return nil
+		},
+	}
+	probeMTUCmd.Flags().StringVar(&mtuTarget, "to", "", "Target server ID, IP address, or hostname (defaults to outbound peer or 1.1.1.1)")
+	probeMTUCmd.Flags().StringVar(&mtuOutboundID, "outbound", "", "Optional outbound ID on <id> to compute overhead and target for")
+	probeMTUCmd.Flags().IntVar(&mtuMin, "min", 0, "Minimum MTU to probe (default 576 IPv4 / 1280 IPv6)")
+	probeMTUCmd.Flags().IntVar(&mtuMax, "max", 1500, "Maximum MTU to probe")
+	probeMTUCmd.Flags().BoolVar(&mtuIPv6, "ipv6", false, "Force ICMPv6 DF probing (-6)")
+	probeMTUCmd.Flags().BoolVar(&mtuApply, "apply", false, "Save recommended MTU to --outbound in network.json (validated before write)")
+	probeMTUCmd.Flags().BoolVar(&mtuUseTypical, "use-typical", false, "With --apply, use typical MTU (without max ContentPaddingAddition) instead of worst-case")
+
+	serverCmd.AddCommand(addCmd, listCmd, removeCmd, statusCmd, updatesCmd, rebootCmd, bootstrapKeyCmd, probeMTUCmd)
 	return serverCmd
+}
+
+func outboundHopTypicalOverhead(net *state.Network, ob *state.Outbound) int {
+	var srvAWG *state.AWGServerConfig
+	if ob.Kind == state.OutboundKindServerLink {
+		if tSrv, _ := net.FindServer(ob.TargetServerID); tSrv != nil {
+			if tInb, _ := tSrv.FindInbound(ob.TargetInboundID); tInb != nil {
+				srvAWG = tInb.AWG
+			}
+		}
+	} else {
+		srvAWG = ob.AWGServer
+	}
+	extra := 0
+	if ob.ObfuscationMode == state.ObfuscationAWG31 && srvAWG != nil && srvAWG.S4 > 0 {
+		extra = srvAWG.S4
+	}
+	return validator.WireGuardBaseOverhead + extra
 }
 
 func expandCLIPath(p string) (string, error) {
